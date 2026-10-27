@@ -8,7 +8,7 @@
 
 Reads your Chrome `token_v2` session cookie (via pycookiecheat), creates an empty
 subpage of the parent page, and hands the Markdown to Notion's private import API
-(getUploadFileUrl/enqueueTask importFile), so Notion itself does the
+(getUploadFileUrl/enqueueImportTask importFile), so Notion itself does the
 Markdown-to-blocks conversion. This is the same conversion as the "Import >
 Markdown" menu item, and the inverse of notion-fetch.
 
@@ -422,8 +422,9 @@ def import_markdown(
     )
     put(upload["signedPutUrl"], data, put_headers(upload), "text/markdown")
     task_id = api_post(
-        "enqueueTask",
+        "enqueueImportTask",
         {
+            "spaceId": space_id,
             "task": {
                 "eventName": "importFile",
                 "request": {
@@ -439,7 +440,7 @@ def import_markdown(
                     "importInstanceId": str(uuid.uuid4()),
                     "importEntryPoint": "modal",
                 },
-            }
+            },
         },
         token,
     )["taskId"]
