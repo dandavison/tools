@@ -118,8 +118,7 @@ def render(
     channel_id: str | None,
     thread_ts: str | None,
 ) -> str:
-    link = permalink(host, channel_id, message["ts"], thread_ts)
-    lines = [f"**{author(message, users)}** · [{when:%H:%M}]({link})", ""]
+    lines = [f"**{author(message, users)}** · [{when:%H:%M}]", ""]
     if content := message.get("content"):
         lines += [slackify(content, users), ""]
     for file in message.get("files", []):
