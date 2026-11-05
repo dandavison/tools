@@ -162,7 +162,10 @@ def slackify(text: str, users: dict[str, Any]) -> str:
         target, _, label = body.partition("|")
         return f"[{label}]({target})" if label else target
 
-    return html.unescape(re.sub(r"<([^<>\s][^<>]*)>", expand, text))
+    text = re.sub(r"<([^<>\s][^<>]*)>", expand, text)
+    # agent-slack renders mentions as bare @<user ID>.
+    text = re.sub(r"@([UW][A-Z0-9]{8,})\b", lambda m: "@" + name(users, m[1]), text)
+    return html.unescape(text)
 
 
 def permalink(host: str, channel_id: str | None, ts: str, thread_ts: str | None) -> str:
