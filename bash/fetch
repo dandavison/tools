@@ -1,0 +1,25 @@
+#!/bin/bash
+
+set -e
+
+usage() {
+    echo "Usage: fetch <notion-or-slack-or-github-issue-url> [fetcher options...]" >&2
+    echo "Prints the fetched Markdown and copies it to the clipboard." >&2
+    exit 1
+}
+
+url=""
+for arg in "$@"; do
+    [[ "$arg" == https://* ]] && url="$arg"
+done
+
+case "$url" in
+    https://*notion.so/* | https://*notion.com/*) fetcher=notion-fetch ;;
+    https://*.slack.com/*) fetcher=slack-fetch ;;
+    https://github.com/*/issues/*) fetcher=gh-issue-fetch ;;
+    *) usage ;;
+esac
+
+out=$("$fetcher" "$@")
+printf '%s\n' "$out"
+printf '%s\n' "$out" | pbcopy
