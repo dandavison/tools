@@ -4,7 +4,7 @@ set -e
 
 usage() {
     echo "Usage: fetch <notion-or-slack-or-github-issue-url> [fetcher options...]" >&2
-    echo "Prints the fetched Markdown and copies it to the clipboard." >&2
+    echo "Copies the fetched Markdown to the clipboard, and prints it if stdout is not a terminal." >&2
     exit 1
 }
 
@@ -21,5 +21,9 @@ case "$url" in
 esac
 
 out=$("$fetcher" "$@")
-printf '%s\n' "$out"
 printf '%s\n' "$out" | pbcopy
+if [[ -t 1 ]]; then
+    echo "$(printf '%s\n' "$out" | uvx -q ttok) tokens written to clipboard"
+else
+    printf '%s\n' "$out"
+fi
