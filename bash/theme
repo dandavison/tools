@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+# Switch Alacritty, tmux, micro, delta, bat and Claude Code between light and dark colours.
+# Usage: theme light|dark|toggle. No arg: report current.
+#
+# Each tool's config reads a gitignored "current" file, which this script
+# overwrites. Alacritty and tmux change immediately. Running micro editors keep
+# their old colours until restarted or `set colorscheme current`. Running Claude
+# Code sessions may need `/theme`.
+set -euo pipefail
+
+dotfiles=~/devenv/dotfiles
+state="$dotfiles/theme-current"
+
+current=$(cat "$state" 2>/dev/null || echo light)
+case "${1:-}" in
+"") echo "$current"; exit ;;
+light | dark) mode=$1 ;;
+toggle) [[ $current == light ]] && mode=dark || mode=light ;;
+*) echo "usage: theme [light|dark|toggle]" >&2; exit 1 ;;
+esac
+
+case $mode in
+light) micro_scheme=github claude_theme=github-light ;;
+dark) micro_scheme=one-dark-black claude_theme=github-dark ;;
+esac
+
+cp "$dotfiles/alacritty/themes/$mode.toml" "$dotfiles/alacritty/themes/current.toml"
+cp "$dotfiles/tmux/themes/$mode.conf" "$dotfiles/tmux/themes/current.conf"
+cp "$dotfiles/delta/themes/$mode.gitconfig" "$dotfiles/delta/themes/current.gitconfig"
+cp "$dotfiles/bat/themes/$mode.config" "$dotfiles/bat/themes/current.config"
+if tmux info &>/dev/null; then
+    tmux source-file "$dotfiles/tmux/themes/current.conf"
+fi
+echo "include \"$micro_scheme\"" >"$dotfiles/micro/colorschemes/current.micro"
+cp "$dotfiles/ai/claude/themes/$claude_theme.json" "$dotfiles/ai/claude/themes/current.json"
+echo "$mode" >"$state"
+echo "$mode"
