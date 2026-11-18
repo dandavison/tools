@@ -21,6 +21,7 @@
 
 import argparse
 import json
+import os
 import re
 import subprocess
 import sys
@@ -333,12 +334,14 @@ def git(args: list[str], cwd: Path) -> str:
 
 
 def gh(args: list[str]) -> str:
-    return run(["gh", *args], cwd=None)
+    # gh colours its JSON when CLICOLOR_FORCE is set, as delta --tui sets it.
+    env = {k: v for k, v in os.environ.items() if k != "CLICOLOR_FORCE"}
+    return run(["gh", *args], cwd=None, env=env)
 
 
-def run(args: list[str], cwd: Path | None) -> str:
+def run(args: list[str], cwd: Path | None, env: dict[str, str] | None = None) -> str:
     result = subprocess.run(
-        args, cwd=cwd, capture_output=True, text=True, timeout=60, check=False
+        args, cwd=cwd, env=env, capture_output=True, text=True, timeout=60, check=False
     )
     if result.returncode != 0:
         sys.exit(result.stderr.strip() or f"{' '.join(args[:2])} failed")
