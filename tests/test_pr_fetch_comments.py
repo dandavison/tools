@@ -14,6 +14,7 @@ working-tree files.
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 from pathlib import Path
 
@@ -208,3 +209,41 @@ def test_a_file_with_no_known_comment_syntax_is_reported_not_written(repo: Path)
     result = run_tool(repo, threads, "--force")
     assert "data.bin" in result.stderr
     assert (repo / "data.bin").read_bytes() == b"\x00binary\n"
+
+
+FAKE_GH = r"""#!/bin/sh
+# Writes JSON as gh does: coloured when CLICOLOR_FORCE is set.
+case "$1 $2" in
+  "pr view") json='{"url":"https://github.com/o/r/pull/1"}' ;;
+  "api graphql") json='{"data":{"repository":{"pullRequest":{"headRefOid":"0","reviewThreads":{"nodes":[]}}}}}' ;;
+  *) echo "fake gh: unexpected arguments: $*" >&2; exit 1 ;;
+esac
+if [ -n "$CLICOLOR_FORCE" ]; then
+  printf '\033[1;37m%s\033[m\n' "$json"
+else
+  printf '%s\n' "$json"
+fi
+"""
+
+
+def test_the_pr_is_found_when_the_caller_forces_colour(repo: Path, tmp_path: Path):
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    gh = bin_dir / "gh"
+    gh.write_text(FAKE_GH)
+    gh.chmod(0o755)
+    result = subprocess.run(
+        [str(SCRIPT_PATH), "--json"],
+        cwd=repo,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+        env={
+            **os.environ,
+            "PATH": f"{bin_dir}:{os.environ['PATH']}",
+            "CLICOLOR_FORCE": "1",
+        },
+    )
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout) == []
