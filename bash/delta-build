@@ -1,0 +1,65 @@
+#!/bin/bash
+# Build delta in release mode and point ~/bin/delta at the binary.
+#
+# In a delta worktree, build that worktree's delta.
+#
+# In a gitu worktree, build ~/src/delta with the delta-gitu crate taken from the
+# worktree rather than from crates.io. Fails, without building, if cargo would
+# not use the worktree: cargo ignores a patch whose version does not satisfy
+# delta's requirement, with only a warning. delta's Cargo.lock, which the patch
+# rewrites, is put back as it was.
+#
+# Fails after building unless cargo's record of the files compiled into the
+# binary includes the worktree's, and the binary is newer than each of them.
+set -euo pipefail
+
+die() {
+    echo "delta-build: $*" >&2
+    exit 1
+}
+
+link=~/bin/delta
+
+repo=$(git rev-parse --show-toplevel 2>/dev/null) ||
+    die "not in a git repository: run this in a delta or gitu worktree"
+build=(build --release)
+if grep -qx 'name = "git-delta"' "$repo/Cargo.toml" 2>/dev/null; then
+    delta=$repo
+elif grep -qx 'name = "delta-gitu"' "$repo/Cargo.toml" 2>/dev/null; then
+    delta=~/src/delta
+    config="patch.crates-io.delta-gitu.path=\"$repo\""
+    build+=(--config "$config")
+else
+    die "$repo is neither a delta nor a gitu worktree"
+fi
+target=$delta/target
+binary=$target/release/delta
+[[ ! -e $link || -L $link ]] || die "$link is not a symlink: not replacing it"
+
+cd "$delta"
+
+if [[ $delta != "$repo" ]]; then
+    lock=$(mktemp)
+    cp Cargo.lock "$lock"
+    trap 'cp "$lock" "$delta/Cargo.lock"; rm -f "$lock"' EXIT
+
+    used=$(cargo metadata --format-version 1 --config "$config" |
+        jq -r '.resolve.nodes[].id | select(test("#delta-gitu@"))')
+    [[ $used == "path+file://$repo#"* ]] ||
+        die "cargo would build delta with $used, not $repo. The worktree's version must satisfy delta-gitu's version in $delta/Cargo.toml."
+fi
+
+# --target-dir: a CARGO_TARGET_DIR in the environment would put the binary elsewhere.
+cargo "${build[@]}" --target-dir "$target"
+
+compiled=$(tr ' ' '\n' <"$binary.d" | grep -F "$repo/") ||
+    die "$binary.d lists no file of $repo: delta was not built with it"
+while read -r file; do
+    [[ $binary -nt $file ]] || die "$binary is not newer than $file: cargo did not rebuild it"
+done <<<"$compiled"
+
+ln -sfn "$binary" "$link"
+[[ $(readlink "$link") == "$binary" ]] || die "$link does not point to $binary"
+
+echo "Built $binary from $repo"
+echo "$link -> $binary"
