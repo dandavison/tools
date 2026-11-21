@@ -1,0 +1,12 @@
+#!/bin/bash
+# The terminal editor. EDITOR, git, fsi, rgi, gitu, tide and the `m` alias all
+# run this, so switching editor means changing the `exec` line at the bottom.
+# Accepts `[+LINE] FILE...`, and also `FILE:LINE`, which is what gitu passes to
+# editors it doesn't recognise.
+
+if [ $# -eq 1 ] && [[ "$1" =~ ^(.+):([0-9]+)$ ]] && [ ! -e "$1" ]; then
+    set -- "+${BASH_REMATCH[2]}" "${BASH_REMATCH[1]}"
+fi
+
+exec emacs -nw -q -l ~/src/devenv/emacs/emacs-minimal.el "$@"
+# exec micro "$@"
