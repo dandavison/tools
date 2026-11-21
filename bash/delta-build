@@ -133,5 +133,5 @@ ln -sfn "$binary" "$link"
 if [[ -n $gitu ]]; then
     echo "$(tilde "$delta") [$delta_version] -> $(tilde "$gitu") [$(version "$gitu")]"
 else
-    echo "$(tilde "$delta") [$delta_version] -> [${used##*@}]"
+    echo "$(tilde "$delta") [$delta_version] -> gitu [${used##*@}]"
 fi
