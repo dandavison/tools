@@ -3,20 +3,21 @@
 #
 # Usage: delta-build [DIR]
 #
-#   In a delta worktree:  build it. With DIR, a gitu worktree, build it with
-#                         DIR's delta-gitu crate.
+#   In a delta worktree:  build it with ~/src/gitu's delta-gitu crate. With DIR,
+#                         a gitu worktree, use DIR's instead. With DIR ".",
+#                         use whatever delta-gitu the worktree is configured
+#                         with.
 #   In a gitu worktree:   build ~/src/delta with this worktree's delta-gitu
 #                         crate. With DIR, a delta worktree, build DIR instead.
 #
-# Without a gitu worktree, delta-gitu must come from crates.io; with one, from
-# that worktree. Fails, without building, if cargo would use any other
+# With a gitu worktree, fails without building if cargo would use any other
 # delta-gitu: cargo ignores a patch whose version does not satisfy delta's
-# requirement, with only a warning. A patch rewrites delta's Cargo.lock, which
+# requirement, with only a warning. The patch rewrites delta's Cargo.lock, which
 # is put back as it was.
 #
 # Fails after building unless cargo's record of the files compiled into the
-# binary contains exactly the expected worktrees' files, and the binary is
-# newer than each of them.
+# binary contains only delta's files and those of the delta-gitu it used, if
+# that is a worktree, and the binary is newer than each of them.
 #
 # Prints what was built, with each version followed by * if the worktree has
 # commits after the commit that set that version.
@@ -64,14 +65,16 @@ tilde() {
 [[ $# -le 1 ]] || die "usage: delta-build [DIR]"
 info=$(worktree .) || exit 1
 read -r kind here <<<"$info"
-gitu=
+configured=
 if [[ $kind == delta ]]; then
     delta=$here
-    if [[ $# -gt 0 ]]; then
-        info=$(worktree "$1") || exit 1
-        read -r kind gitu <<<"$info"
-        [[ $kind == gitu ]] || die "$1 is not a gitu worktree"
+    info=$(worktree "${1:-$HOME/src/gitu}") || exit 1
+    read -r kind gitu <<<"$info"
+    if [[ $kind == delta && $gitu == "$delta" ]]; then
+        configured=1
+        gitu=
     fi
+    [[ -n $configured || $kind == gitu ]] || die "$1 is not a gitu worktree, or \".\""
 else
     gitu=$here
     delta=~/src/delta
@@ -100,24 +103,29 @@ if [[ -n $gitu ]]; then
     # cargo uses a patch whose version differs from the one locked only after
     # an update. If the update fails, the check below says why.
     cargo update --quiet -p delta-gitu --config "$config" || true
-    expected="path+file://$gitu#"
-else
-    expected="registry+https://github.com/rust-lang/crates.io-index#"
 fi
 
 used=$(cargo "${metadata[@]}" | jq -r '.resolve.nodes[].id | select(test("#delta-gitu@"))')
-[[ $used == "$expected"* && $used != *$'\n'* ]] ||
-    die "cargo would build delta with delta-gitu $used, not $expected... Check delta-gitu's version in $delta/Cargo.toml and any [patch] in cargo config."
+[[ -n $used && $used != *$'\n'* ]] || die "cargo would build delta with delta-gitu [$used]: expected exactly one"
+if [[ -n $configured ]]; then
+    if [[ $used == path+file://* ]]; then
+        gitu=${used#path+file://}
+        gitu=${gitu%%#*}
+    fi
+else
+    [[ $used == "path+file://$gitu#"* ]] ||
+        die "cargo would build delta with delta-gitu $used, not $gitu. Check delta-gitu's version in $delta/Cargo.toml and any [patch] in cargo config."
+fi
 
 # --target-dir: a CARGO_TARGET_DIR in the environment would put the binary elsewhere.
 cargo "${build[@]}"
 
-# Crates from crates.io are not listed, so every file listed must be delta's or,
-# if given, the gitu worktree's.
+# Crates that are not path dependencies are not listed, so every file listed
+# must be delta's or the delta-gitu worktree's.
 compiled=$(tr ' ' '\n' <"$binary.d" | grep -v -e '^$' -e ':$')
 while read -r file; do
     [[ $file == "$delta/"* || (-n $gitu && $file == "$gitu/"*) ]] ||
-        die "$binary was built with $file, which is in neither $delta nor ${gitu:-a gitu worktree}"
+        die "$binary was built with $file, which is not in $delta${gitu:+ or $gitu}"
     [[ $binary -nt $file ]] || die "$binary is not newer than $file: cargo did not rebuild it"
 done <<<"$compiled"
 grep -qF "$delta/" <<<"$compiled" || die "$binary.d lists no file of $delta"
