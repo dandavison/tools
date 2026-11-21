@@ -1,16 +1,25 @@
 #!/bin/bash
 # Build delta in release mode and point ~/bin/delta at the binary.
 #
-# In a delta worktree, build that worktree's delta.
+# Usage: delta-build [DIR]
 #
-# In a gitu worktree, build ~/src/delta with the delta-gitu crate taken from the
-# worktree rather than from crates.io. Fails, without building, if cargo would
-# not use the worktree: cargo ignores a patch whose version does not satisfy
-# delta's requirement, with only a warning. delta's Cargo.lock, which the patch
-# rewrites, is put back as it was.
+#   In a delta worktree:  build it. With DIR, a gitu worktree, build it with
+#                         DIR's delta-gitu crate.
+#   In a gitu worktree:   build ~/src/delta with this worktree's delta-gitu
+#                         crate. With DIR, a delta worktree, build DIR instead.
+#
+# Without a gitu worktree, delta-gitu must come from crates.io; with one, from
+# that worktree. Fails, without building, if cargo would use any other
+# delta-gitu: cargo ignores a patch whose version does not satisfy delta's
+# requirement, with only a warning. A patch rewrites delta's Cargo.lock, which
+# is put back as it was.
 #
 # Fails after building unless cargo's record of the files compiled into the
-# binary includes the worktree's, and the binary is newer than each of them.
+# binary contains exactly the expected worktrees' files, and the binary is
+# newer than each of them.
+#
+# Prints what was built, with each version followed by * if the worktree has
+# commits after the commit that set that version.
 set -euo pipefail
 
 die() {
@@ -20,46 +29,109 @@ die() {
 
 link=~/bin/delta
 
-repo=$(git rev-parse --show-toplevel 2>/dev/null) ||
-    die "not in a git repository: run this in a delta or gitu worktree"
-build=(build --release)
-if grep -qx 'name = "git-delta"' "$repo/Cargo.toml" 2>/dev/null; then
-    delta=$repo
-elif grep -qx 'name = "delta-gitu"' "$repo/Cargo.toml" 2>/dev/null; then
-    delta=~/src/delta
-    config="patch.crates-io.delta-gitu.path=\"$repo\""
-    build+=(--config "$config")
+# The worktree containing $1, and its package: delta or gitu.
+worktree() {
+    local root
+    root=$(git -C "$1" rev-parse --show-toplevel 2>/dev/null) || die "$1 is not in a git repository"
+    if grep -qx 'name = "git-delta"' "$root/Cargo.toml" 2>/dev/null; then
+        echo "delta $root"
+    elif grep -qx 'name = "delta-gitu"' "$root/Cargo.toml" 2>/dev/null; then
+        echo "gitu $root"
+    else
+        die "$root is neither a delta nor a gitu worktree"
+    fi
+}
+
+# The package version of the worktree $1, followed by * if it has commits after
+# the commit that set that version.
+version() {
+    local v bump
+    v=$(sed -n 's/^version = "\(.*\)"$/\1/p' "$1/Cargo.toml" | head -1)
+    [[ -n $v ]] || die "no version in $1/Cargo.toml"
+    bump=$(git -C "$1" log -1 --format=%H -S"version = \"$v\"" -- Cargo.toml)
+    [[ -n $bump ]] || die "no commit in $1 sets version $v"
+    if [[ $(git -C "$1" rev-list --count "$bump..HEAD") -gt 0 ]]; then
+        echo "$v*"
+    else
+        echo "$v"
+    fi
+}
+
+tilde() {
+    echo "${1/#$HOME/~}"
+}
+
+[[ $# -le 1 ]] || die "usage: delta-build [DIR]"
+info=$(worktree .) || exit 1
+read -r kind here <<<"$info"
+gitu=
+if [[ $kind == delta ]]; then
+    delta=$here
+    if [[ $# -gt 0 ]]; then
+        info=$(worktree "$1") || exit 1
+        read -r kind gitu <<<"$info"
+        [[ $kind == gitu ]] || die "$1 is not a gitu worktree"
+    fi
 else
-    die "$repo is neither a delta nor a gitu worktree"
+    gitu=$here
+    delta=~/src/delta
+    if [[ $# -gt 0 ]]; then
+        info=$(worktree "$1") || exit 1
+        read -r kind delta <<<"$info"
+        [[ $kind == delta ]] || die "$1 is not a delta worktree"
+    fi
 fi
+
 target=$delta/target
 binary=$target/release/delta
 [[ ! -e $link || -L $link ]] || die "$link is not a symlink: not replacing it"
 
 cd "$delta"
 
-if [[ $delta != "$repo" ]]; then
+build=(build --release --target-dir "$target")
+metadata=(metadata --format-version 1)
+if [[ -n $gitu ]]; then
+    config="patch.crates-io.delta-gitu.path=\"$gitu\""
+    build+=(--config "$config")
+    metadata+=(--config "$config")
     lock=$(mktemp)
     cp Cargo.lock "$lock"
     trap 'cp "$lock" "$delta/Cargo.lock"; rm -f "$lock"' EXIT
-
-    used=$(cargo metadata --format-version 1 --config "$config" |
-        jq -r '.resolve.nodes[].id | select(test("#delta-gitu@"))')
-    [[ $used == "path+file://$repo#"* ]] ||
-        die "cargo would build delta with $used, not $repo. The worktree's version must satisfy delta-gitu's version in $delta/Cargo.toml."
+    # cargo uses a patch whose version differs from the one locked only after
+    # an update. If the update fails, the check below says why.
+    cargo update --quiet -p delta-gitu --config "$config" || true
+    expected="path+file://$gitu#"
+else
+    expected="registry+https://github.com/rust-lang/crates.io-index#"
 fi
 
-# --target-dir: a CARGO_TARGET_DIR in the environment would put the binary elsewhere.
-cargo "${build[@]}" --target-dir "$target"
+used=$(cargo "${metadata[@]}" | jq -r '.resolve.nodes[].id | select(test("#delta-gitu@"))')
+[[ $used == "$expected"* && $used != *$'\n'* ]] ||
+    die "cargo would build delta with delta-gitu $used, not $expected... Check delta-gitu's version in $delta/Cargo.toml and any [patch] in cargo config."
 
-compiled=$(tr ' ' '\n' <"$binary.d" | grep -F "$repo/") ||
-    die "$binary.d lists no file of $repo: delta was not built with it"
+# --target-dir: a CARGO_TARGET_DIR in the environment would put the binary elsewhere.
+cargo "${build[@]}"
+
+# Crates from crates.io are not listed, so every file listed must be delta's or,
+# if given, the gitu worktree's.
+compiled=$(tr ' ' '\n' <"$binary.d" | grep -v -e '^$' -e ':$')
 while read -r file; do
+    [[ $file == "$delta/"* || (-n $gitu && $file == "$gitu/"*) ]] ||
+        die "$binary was built with $file, which is in neither $delta nor ${gitu:-a gitu worktree}"
     [[ $binary -nt $file ]] || die "$binary is not newer than $file: cargo did not rebuild it"
 done <<<"$compiled"
+grep -qF "$delta/" <<<"$compiled" || die "$binary.d lists no file of $delta"
+[[ -z $gitu ]] || grep -qF "$gitu/" <<<"$compiled" || die "$binary.d lists no file of $gitu: delta was not built with it"
+
+delta_version=$(version "$delta")
+[[ $("$binary" --version) == "delta ${delta_version%\*}" ]] ||
+    die "$binary --version says $("$binary" --version), not delta ${delta_version%\*}"
 
 ln -sfn "$binary" "$link"
 [[ $(readlink "$link") == "$binary" ]] || die "$link does not point to $binary"
 
-echo "Built $binary from $repo"
-echo "$link -> $binary"
+if [[ -n $gitu ]]; then
+    echo "$(tilde "$delta") [$delta_version] -> $(tilde "$gitu") [$(version "$gitu")]"
+else
+    echo "$(tilde "$delta") [$delta_version] -> [${used##*@}]"
+fi
