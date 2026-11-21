@@ -127,8 +127,8 @@ delta_version=$(version "$delta")
 [[ $("$binary" --version) == "delta ${delta_version%\*}" ]] ||
     die "$binary --version says $("$binary" --version), not delta ${delta_version%\*}"
 
-ln -sfn "$binary" "$link"
-[[ $(readlink "$link") == "$binary" ]] || die "$link does not point to $binary"
+bin "$binary"
+[[ $(readlink "$link") == "$(readlink -f "$binary")" ]] || die "$link does not point to $binary"
 
 if [[ -n $gitu ]]; then
     echo "$(tilde "$delta") [$delta_version] -> $(tilde "$gitu") [$(version "$gitu")]"
