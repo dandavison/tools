@@ -3,7 +3,7 @@
 #
 # Usage: delta-build [DIR]
 #
-#   In a delta worktree:  build it with ~/src/gitu's delta-gitu crate. With DIR,
+#   In a delta worktree:  build it with ~/src/delta-tui's delta-gitu crate. With DIR,
 #                         a gitu worktree, use DIR's instead. With DIR ".",
 #                         use whatever delta-gitu the worktree is configured
 #                         with.
@@ -68,7 +68,7 @@ read -r kind here <<<"$info"
 configured=
 if [[ $kind == delta ]]; then
     delta=$here
-    info=$(worktree "${1:-$HOME/src/gitu}") || exit 1
+    info=$(worktree "${1:-$HOME/src/delta-tui}") || exit 1
     read -r kind gitu <<<"$info"
     if [[ $kind == delta && $gitu == "$delta" ]]; then
         configured=1
