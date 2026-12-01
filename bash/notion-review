@@ -1,0 +1,95 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Open a Notion page in `delta tui` with its Notion comments imported into a
+# durable local git repo so you can quit, reopen, and converse with an AI about
+# the document.
+#
+# Usage:
+#   notion-review <notion-url> [--refresh] [--refresh-comments] [--profile PROFILE]
+#
+# State lives in ${NOTION_REVIEW_DIR:-~/.local/share/notion-review}/<page-id>/.
+# Re-running with the same URL reopens the local copy and its comments without
+# re-fetching. Pass --refresh to re-fetch the page and comments, or
+# --refresh-comments to pull only new Notion comments.
+
+usage() {
+    cat >&2 <<'EOF'
+Usage: notion-review <notion-url> [--refresh] [--refresh-comments] [--profile PROFILE]
+
+Open a Notion page in delta tui with its comments imported for durable AI review.
+  --refresh           Re-fetch the Notion page markdown and comments
+  --refresh-comments  Re-fetch only Notion comments (fast, skips page export)
+  --profile PROFILE   Chrome profile passed to notion-fetch
+EOF
+    exit 2
+}
+
+url=""
+refresh=0
+refresh_comments=0
+profile_args=()
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --refresh) refresh=1; shift ;;
+        --refresh-comments) refresh_comments=1; shift ;;
+        --profile)
+            [ $# -ge 2 ] || usage
+            profile_args=(--profile "$2")
+            shift 2
+            ;;
+        -h|--help) usage ;;
+        -*) echo "notion-review: unknown option: $1" >&2; usage ;;
+        *)
+            [ -z "$url" ] || usage
+            url="$1"
+            shift
+            ;;
+    esac
+done
+
+[ -n "$url" ] || usage
+
+# Extract the last 32-hex Notion page ID (ignoring any #block anchor).
+page_id=$(
+    printf '%s' "${url%%#*}" \
+        | grep -oiE '[0-9a-f]{8}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{12}' \
+        | tail -n 1 \
+        | tr -d '-' \
+        | tr '[:upper:]' '[:lower:]'
+)
+if [ -z "$page_id" ]; then
+    echo "notion-review: no Notion page id found in URL: $url" >&2
+    exit 1
+fi
+
+base_dir="${NOTION_REVIEW_DIR:-$HOME/.local/share/notion-review}"
+repo="$base_dir/$page_id"
+doc="$repo/page.md"
+
+tmp_comments=$(mktemp)
+trap 'rm -f "$tmp_comments"' EXIT
+
+if [ ! -d "$repo/.git" ]; then
+    mkdir -p "$repo"
+    git -C "$repo" init -q -b main
+    refresh=1
+elif [ ! -f "$doc" ]; then
+    refresh=1
+fi
+
+if [ "$refresh" -eq 1 ]; then
+    notion-fetch "$url" "${profile_args[@]}" --comments-json "$tmp_comments" > "$doc"
+    if ! git -C "$repo" rev-parse --verify HEAD >/dev/null 2>&1; then
+        git -C "$repo" add page.md
+        git -C "$repo" commit -q -m "Fetch Notion page $page_id"
+    fi
+    (cd "$repo" && delta tui review import --path page.md < "$tmp_comments")
+elif [ "$refresh_comments" -eq 1 ]; then
+    notion-fetch "$url" "${profile_args[@]}" --comments-json - > "$tmp_comments"
+    (cd "$repo" && delta tui review import --path page.md < "$tmp_comments")
+fi
+
+cd "$repo"
+exec delta tui "$doc"
