@@ -1,17 +1,17 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Open a Notion page in `delta tui` with its Notion comments imported into a
-# durable local git repo so you can quit, reopen, and converse with an AI about
-# the document.
+# Open a Notion page in `delta tui` with its Notion comments imported for durable
+# AI review so you can quit, reopen, and converse with an agent about the doc.
 #
 # Usage:
 #   notion-review <notion-url> [--refresh] [--refresh-comments] [--profile PROFILE]
 #
-# State lives in ${NOTION_REVIEW_DIR:-~/.local/share/notion-review}/<page-id>/.
-# Re-running with the same URL reopens the local copy and its comments without
-# re-fetching. Pass --refresh to re-fetch the page and comments, or
-# --refresh-comments to pull only new Notion comments.
+# When run inside a git repository, stores the page at .notion-review/<page-id>.md
+# (excluded via git's info/exclude) and imports comments into the current branch's
+# files review, so an agent listening in this repo receives `@` messages.
+# When run outside any git repository, uses a standalone repo under
+# ${NOTION_REVIEW_DIR:-~/.local/share/notion-review}/<page-id>/.
 
 usage() {
     cat >&2 <<'EOF'
@@ -64,31 +64,46 @@ if [ -z "$page_id" ]; then
     exit 1
 fi
 
-base_dir="${NOTION_REVIEW_DIR:-$HOME/.local/share/notion-review}"
-repo="$base_dir/$page_id"
-doc="$repo/page.md"
-
 tmp_comments=$(mktemp)
 trap 'rm -f "$tmp_comments"' EXIT
 
-if [ ! -d "$repo/.git" ]; then
-    mkdir -p "$repo"
-    git -C "$repo" init -q -b main
-    refresh=1
-elif [ ! -f "$doc" ]; then
-    refresh=1
+if repo=$(git rev-parse --show-toplevel 2>/dev/null); then
+    common_dir=$(git -C "$repo" rev-parse --path-format=absolute --git-common-dir)
+    exclude="$common_dir/info/exclude"
+    mkdir -p "$common_dir/info"
+    if [ ! -f "$exclude" ] || ! grep -qxF '.notion-review/' "$exclude"; then
+        printf '\n.notion-review/\n' >> "$exclude"
+    fi
+    rel_path=".notion-review/$page_id.md"
+    doc="$repo/$rel_path"
+    mkdir -p "$repo/.notion-review"
+    standalone=0
+    [ -f "$doc" ] || refresh=1
+else
+    base_dir="${NOTION_REVIEW_DIR:-$HOME/.local/share/notion-review}"
+    repo="$base_dir/$page_id"
+    rel_path="page.md"
+    doc="$repo/$rel_path"
+    standalone=1
+    if [ ! -d "$repo/.git" ]; then
+        mkdir -p "$repo"
+        git -C "$repo" init -q -b main
+        refresh=1
+    elif [ ! -f "$doc" ]; then
+        refresh=1
+    fi
 fi
 
 if [ "$refresh" -eq 1 ]; then
     notion-fetch "$url" "${profile_args[@]}" --comments-json "$tmp_comments" > "$doc"
-    if ! git -C "$repo" rev-parse --verify HEAD >/dev/null 2>&1; then
-        git -C "$repo" add page.md
+    if [ "$standalone" -eq 1 ] && ! git -C "$repo" rev-parse --verify HEAD >/dev/null 2>&1; then
+        git -C "$repo" add "$rel_path"
         git -C "$repo" commit -q -m "Fetch Notion page $page_id"
     fi
-    (cd "$repo" && delta tui review import --path page.md < "$tmp_comments")
+    (cd "$repo" && delta tui review import --path "$rel_path" < "$tmp_comments")
 elif [ "$refresh_comments" -eq 1 ]; then
     notion-fetch "$url" "${profile_args[@]}" --comments-json - > "$tmp_comments"
-    (cd "$repo" && delta tui review import --path page.md < "$tmp_comments")
+    (cd "$repo" && delta tui review import --path "$rel_path" < "$tmp_comments")
 fi
 
 cd "$repo"
