@@ -13,9 +13,24 @@ high-fidelity export, identical to the "Export" menu item.
 
 Usage:
   notion-fetch <notion-url> [--recursive] [--profile "Profile 1"]
+  notion-fetch <notion-url> --no-comments
+  notion-fetch <notion-url> --comments-json <path|->
+  notion-fetch --metadata <notion-url>... [--profile "Profile 1"]
 
 Notion's export omits comments, so the page's comment threads are fetched
-separately from the private record API and appended.
+separately from the private record API and appended (unless --no-comments or
+--comments-json is given). With --comments-json <path>, comments are written as
+JSON for `delta tui review import` instead of appended; with `--comments-json -`,
+only the comments JSON is printed to stdout without running the export.
+
+With --metadata, it prints no content: for each URL, in order, a JSON object
+with the page's id (32 hex digits), title, created and updated times (RFC 3339)
+and the pages it links to, from the private record API. A page's own
+last_edited_time doesn't change when its blocks do, so `updated` is the latest
+edit of the page, its blocks (not those of its child pages) and its comments.
+`links` are its child pages, links to pages (alias blocks and URLs in text) and
+page mentions, each {"id", "kind"} with kind "child", "link" or "mention". A
+page that can't be read is {"url", "id", "error"}.
 
 Requires being logged into Notion in Chrome. The first run triggers a one-time
 macOS Keychain prompt for "Chrome Safe Storage"; click "Always Allow".
@@ -36,6 +51,7 @@ import urllib.parse
 import urllib.request
 import zipfile
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, NoReturn
 
@@ -43,7 +59,7 @@ from pycookiecheat import chrome_cookies
 
 API = "https://www.notion.so/api/v3"
 UUID_RE = re.compile(
-    r"[0-9a-f]{8}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{12}", re.I
+    r"[0-9a-f]{8}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{12}", re.IGNORECASE
 )
 
 
@@ -51,17 +67,45 @@ def main() -> int:
     ap = argparse.ArgumentParser(
         description="Export a Notion page to Markdown on stdout."
     )
-    ap.add_argument("url", help="Notion page URL")
+    ap.add_argument("url", nargs="+", help="Notion page URL (several with --metadata)")
     ap.add_argument("--recursive", action="store_true", help="include subpages")
+    ap.add_argument(
+        "--metadata",
+        action="store_true",
+        help="print each page's id, title, times and links as JSON, not its content",
+    )
+    ap.add_argument(
+        "--no-comments",
+        action="store_true",
+        help="omit the appended ## Comments markdown section",
+    )
+    ap.add_argument(
+        "--comments-json",
+        metavar="PATH",
+        help="write structured comments JSON (for `delta tui review import`) to PATH, or `-` for stdout only (skips markdown export)",
+    )
     ap.add_argument(
         "--profile", help='Chrome profile, e.g. "Profile 1" (default: Default)'
     )
     ap.add_argument("--timeout", type=int, default=180, help="export wait, seconds")
     args = ap.parse_args()
 
-    block_id = extract_block_id(args.url)
     cookies = notion_cookies(args.profile)
     token = cookies["token_v2"]
+    if args.metadata:
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            pages = list(pool.map(lambda url: page_metadata(url, token), args.url))
+        json.dump(pages, sys.stdout, indent=1)
+        sys.stdout.write("\n")
+        return 0
+    if len(args.url) != 1:
+        die("give one URL, or several with --metadata")
+    block_id = extract_block_id(args.url[0])
+
+    if args.comments_json == "-":
+        json.dump(comments_json(block_id, token), sys.stdout, indent=2)
+        sys.stdout.write("\n")
+        return 0
 
     space_id = block_space_id(block_id, token)
     output_key = enqueue_export(block_id, space_id, token, args.recursive)
@@ -69,8 +113,157 @@ def main() -> int:
     export_url = poll_export(output_key, space_id, token, args.timeout)
     log(f"downloading {export_url}")
     sys.stdout.write(markdown_from_zip(download(export_url, cookies)))
-    sys.stdout.write(comments_markdown(block_id, token))
+    if args.comments_json:
+        Path(args.comments_json).write_text(
+            json.dumps(comments_json(block_id, token), indent=2) + "\n"
+        )
+    elif not args.no_comments:
+        sys.stdout.write(comments_markdown(block_id, token))
     return 0
+
+
+def page_metadata(url: str, token: str) -> dict[str, Any]:
+    """The page's id, title, created and updated times, and the pages it links to."""
+    block_id = extract_block_id(url)
+    out: dict[str, Any] = {"url": url, "id": block_id.replace("-", "")}
+    body = {
+        "requests": [{"pointer": {"table": "block", "id": block_id}, "version": -1}]
+    }
+    rec = unwrap(
+        api_post("syncRecordValues", body, token)["recordMap"]["block"].get(block_id)
+    )
+    if rec is None or rec.get("alive") is False:
+        out["error"] = "no access, or no such page"
+        return out
+    records = load_page_records(block_id, token)
+    blocks = records["block"]
+    blocks.setdefault(block_id, rec)
+    users = records.get("notion_user", {})
+    own = complete_blocks(blocks, block_id, token)
+    out["title"] = page_title(blocks[block_id], records)
+    out["created"] = rfc3339(blocks[block_id].get("created_time"))
+    times = [b.get("last_edited_time") for b in own]
+    for c in records.get("comment", {}).values():
+        if c.get("alive") is not False:
+            times += [c.get("created_time"), c.get("last_edited_time")]
+    out["updated"] = rfc3339(max(t for t in times if isinstance(t, (int, float))))
+    out["links"] = page_links(own, blocks, block_id, users)
+    return out
+
+
+def page_blocks(blocks: dict[str, Any], root: str) -> list[dict[str, Any]]:
+    """The page's block and its descendants, without the contents of child pages."""
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    stack = [root]
+    while stack:
+        bid = stack.pop()
+        if bid in seen or bid not in blocks:
+            continue
+        seen.add(bid)
+        block = blocks[bid]
+        out.append(block)
+        if bid == root or block.get("type") not in ("page", "collection_view_page"):
+            stack.extend(reversed(block.get("content") or []))
+    return out
+
+
+def complete_blocks(
+    blocks: dict[str, Any], root: str, token: str
+) -> list[dict[str, Any]]:
+    """The page's blocks, fetching by id any that loading the page's chunks left out, such as
+    some blocks in columns, so that `updated` covers every block."""
+    for _ in range(20):
+        own = page_blocks(blocks, root)
+        missing = sorted(
+            {
+                c
+                for b in own
+                if b["id"] == root
+                or b.get("type") not in ("page", "collection_view_page")
+                for c in b.get("content") or []
+                if c not in blocks
+            }
+        )
+        if not missing:
+            return own
+        body = {
+            "requests": [
+                {"pointer": {"table": "block", "id": c}, "version": -1} for c in missing
+            ]
+        }
+        found = api_post("syncRecordValues", body, token)["recordMap"].get("block", {})
+        added = 0
+        for c in missing:
+            value = unwrap(found.get(c))
+            if value is not None:
+                blocks[c] = value
+                added += 1
+        if added == 0:
+            die(f"page {root}: cannot load blocks {', '.join(missing)}")
+    die(f"page {root}: blocks are still missing after 20 rounds of loading")
+
+
+def page_title(block: dict[str, Any], records: dict[str, dict[str, Any]]) -> str:
+    users = records.get("notion_user", {})
+    title = rich_text((block.get("properties") or {}).get("title"), users)
+    if not title and block.get("collection_id"):
+        collection = records.get("collection", {}).get(block["collection_id"]) or {}
+        title = rich_text(collection.get("name"), users)
+    return one_line(title) or "Untitled"
+
+
+def page_links(
+    own: list[dict[str, Any]], blocks: dict[str, Any], root: str, users: dict[str, Any]
+) -> list[dict[str, str]]:
+    """The pages that the page's blocks link to, in order, without repeats or the page."""
+    links: list[dict[str, str]] = []
+    seen = {root.replace("-", "")}
+
+    def add(page_id: str | None, kind: str) -> None:
+        if not page_id:
+            return
+        found = UUID_RE.search(page_id)
+        if not found:
+            return
+        pid = found.group(0).replace("-", "").lower()
+        if pid not in seen:
+            seen.add(pid)
+            links.append({"id": pid, "kind": kind})
+
+    for block in own:
+        if block["id"] != root and block.get("type") in (
+            "page",
+            "collection_view_page",
+        ):
+            add(block["id"], "child")
+        if block.get("type") == "alias":
+            add(
+                ((block.get("format") or {}).get("alias_pointer") or {}).get("id"),
+                "link",
+            )
+        for prop in (block.get("properties") or {}).values():
+            for seg in prop if isinstance(prop, list) else []:
+                decorations = seg[1] if isinstance(seg, list) and len(seg) > 1 else []
+                for d in decorations if isinstance(decorations, list) else []:
+                    if not isinstance(d, list) or len(d) < 2:
+                        continue
+                    if d[0] == "p":
+                        add(d[1], "mention")
+                    elif d[0] == "a" and isinstance(d[1], str):
+                        target = urllib.parse.urlparse(d[1])
+                        if target.netloc.endswith(("notion.so", "notion.com")) or (
+                            not target.netloc and target.path.startswith("/")
+                        ):
+                            add(target.path, "link")
+    return links
+
+
+def rfc3339(ms: Any) -> str | None:
+    if not isinstance(ms, (int, float)):
+        return None
+    t = datetime.datetime.fromtimestamp(ms / 1000, tz=datetime.UTC)
+    return t.isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
 def extract_block_id(url: str) -> str:
@@ -239,6 +432,81 @@ def indented(value: str) -> str:
     """Cell text spanning several Notion blocks becomes indented paragraphs so it
     stays inside its bullet."""
     return "\n\n  ".join(line.strip() for line in value.splitlines() if line.strip())
+
+
+def comments_json(page_id: str, token: str) -> dict[str, Any]:
+    """Fetch comments as structured JSON for `delta tui review import`."""
+    records = load_page_records(page_id, token)
+    return build_comments_json(
+        records.get("block", {}),
+        page_id,
+        records.get("discussion", {}),
+        records.get("comment", {}),
+        records.get("notion_user", {}),
+    )
+
+
+def build_comments_json(
+    blocks: dict[str, Any],
+    page_id: str,
+    discussions: dict[str, Any],
+    comments: dict[str, Any],
+    users: dict[str, Any],
+) -> dict[str, Any]:
+    """Build `{"threads": [...]}` matching `delta tui review import`'s JSON schema."""
+    order = block_order(blocks, page_id)
+    position = {bid: i for i, bid in enumerate(order)}
+    grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for c in comments.values():
+        if c.get("alive") is not False:
+            pid = c.get("parent_id")
+            if isinstance(pid, str):
+                grouped[pid].append(c)
+
+    def thread_key(discussion_id: str) -> tuple[int, str]:
+        anchor = (discussions.get(discussion_id) or {}).get("parent_id")
+        return position.get(anchor, len(order)), discussion_id
+
+    out_threads: list[dict[str, Any]] = []
+    for did in sorted(grouped, key=thread_key):
+        disc = discussions.get(did) or {}
+        quote = rich_text(disc.get("context"), users).strip()
+        parent_id = disc.get("parent_id")
+        parent_block = (
+            blocks.get(parent_id)
+            if isinstance(parent_id, str) and parent_id != page_id
+            else None
+        )
+        block_text = (
+            rich_text(
+                (parent_block.get("properties") or {}).get("title"), users
+            ).strip()
+            if parent_block
+            else ""
+        )
+        items: list[dict[str, Any]] = []
+        for c in sorted(grouped[did], key=lambda c: c.get("created_time") or 0):
+            author = users.get(c.get("created_by_id") or c.get("created_by")) or {}
+            entry: dict[str, Any] = {
+                "id": c["id"],
+                "author": user_name(author),
+                "body": rich_text(c.get("text"), users).strip(),
+            }
+            created_at = rfc3339(c.get("created_time"))
+            if created_at:
+                entry["created_at"] = created_at
+            items.append(entry)
+        thread: dict[str, Any] = {
+            "id": did,
+            "resolved": bool(disc.get("resolved")),
+            "comments": items,
+        }
+        if quote:
+            thread["quote"] = quote
+        if block_text:
+            thread["context"] = block_text
+        out_threads.append(thread)
+    return {"threads": out_threads}
 
 
 def comments_markdown(page_id: str, token: str) -> str:
