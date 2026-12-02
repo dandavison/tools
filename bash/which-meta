@@ -1,0 +1,16 @@
+#!/bin/bash
+set -e
+
+die() {
+    echo "$1" 1>&2
+    exit 1
+}
+[ $# -eq 1 ] || die "usage: which-meta NAME"
+path=$(command -v "$1") || die "error: $1 not found"
+target=$(readlink -f "$path")
+echo "$target"
+if stat --version >/dev/null 2>&1; then
+    stat -c '%y' "$target" | cut -d. -f1
+else
+    stat -f '%Sm' -t '%Y-%m-%d %H:%M:%S' "$target"
+fi
