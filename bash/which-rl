@@ -1,2 +1,10 @@
 #!/bin/bash
-readlink -f $(which "$1")
+set -e
+
+die() {
+    echo "$1" 1>&2
+    exit 1
+}
+[ $# -eq 1 ] || die "usage: which-rl NAME"
+path=$(command -v "$1") || die "error: $1 not found"
+readlink -f "$path"
