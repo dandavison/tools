@@ -1,12 +1,20 @@
 #!/bin/bash
 # The terminal editor. EDITOR, git, fsi, rgi, gitu, tide and the `m` alias all
-# run this, so switching editor means changing the `exec` line at the bottom.
+# run this, so switching editor means changing `editor` below.
 # Accepts `[+LINE] FILE...`, and also `FILE:LINE`, which is what gitu passes to
 # editors it doesn't recognise.
+
+editor=emacs # emacs | micro
 
 if [ $# -eq 1 ] && [[ "$1" =~ ^(.+):([0-9]+)$ ]] && [ ! -e "$1" ]; then
     set -- "+${BASH_REMATCH[2]}" "${BASH_REMATCH[1]}"
 fi
 
-exec emacs -nw -q -l ~/src/devenv/emacs/emacs-minimal.el "$@"
-# exec micro "$@"
+case "$editor" in
+emacs) exec emacs -nw -q -l ~/src/devenv/emacs/emacs-minimal.el "$@" ;;
+micro) exec micro "$@" ;;
+*)
+    echo "tui-editor: unknown editor: $editor" >&2
+    exit 1
+    ;;
+esac
