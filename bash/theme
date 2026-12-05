@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
-# Switch Alacritty, tmux, micro, delta, bat and Claude Code between light and dark colours.
+# Switch Alacritty, tmux, micro, delta, bat, Claude Code and Antigravity between light and dark colours.
 # Usage: theme light|dark|toggle. No arg: report current.
 #
-# Each tool's config reads a gitignored "current" file, which this script
-# overwrites. Alacritty and tmux change immediately. Running micro editors keep
-# their old colours until restarted or `set colorscheme current`. Running Claude
-# Code sessions may need `/theme`.
+# Most tools read a gitignored "current" file, which this script overwrites;
+# Antigravity's settings.json is updated in place. Alacritty and tmux change
+# immediately. Running micro editors keep their old colours until restarted or
+# `set colorscheme current`. Running Claude Code sessions may need `/theme`,
+# and running Antigravity sessions may need `/config` or a restart.
 set -euo pipefail
 
 dotfiles=~/devenv/dotfiles
@@ -33,5 +34,15 @@ if tmux info &>/dev/null; then
 fi
 echo "include \"$micro_scheme\"" >"$dotfiles/micro/colorschemes/current.micro"
 cp "$dotfiles/ai/claude/themes/$claude_theme.json" "$dotfiles/ai/claude/themes/current.json"
+agy_settings=~/.gemini/antigravity-cli/settings.json
+if [[ -f "$agy_settings" ]]; then
+    tmp=$(mktemp "$agy_settings.XXXXXX")
+    if jq --arg scheme "$mode" '.colorScheme = $scheme' "$agy_settings" >"$tmp"; then
+        mv "$tmp" "$agy_settings"
+    else
+        rm -f "$tmp"
+        exit 1
+    fi
+fi
 echo "$mode" >"$state"
 echo "$mode"
