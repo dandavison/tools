@@ -4,17 +4,14 @@
 # Accepts `[+LINE] FILE...`, and also `FILE:LINE`, which is what gitu passes to
 # editors it doesn't recognise.
 
-editor=emacs # emacs | micro
 
 if [ $# -eq 1 ] && [[ "$1" =~ ^(.+):([0-9]+)$ ]] && [ ! -e "$1" ]; then
     set -- "+${BASH_REMATCH[2]}" "${BASH_REMATCH[1]}"
 fi
 
+editor=micro
+
 case "$editor" in
 emacs) exec emacs -nw -q -l ~/src/devenv/emacs/emacs-minimal.el "$@" ;;
 micro) exec micro "$@" ;;
-*)
-    echo "tui-editor: unknown editor: $editor" >&2
-    exit 1
-    ;;
 esac
