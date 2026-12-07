@@ -440,6 +440,28 @@ def fixed_point(e: Element, p: tuple[float, float]) -> list[float]:
     return [min(max(fx, 0.0), 1.0), min(max(fy, 0.0), 1.0)]
 
 
+def enter_logo(
+    pts: list[tuple[float, float]], top_layer: Element
+) -> list[tuple[float, float]]:
+    """End an arrow at the logo's top diamond, keeping its last segment straight.
+
+    An arrow that arrives from above ends just above the diamond. An arrow that
+    arrives from the side ends at the diamond's left or right corner, and its last
+    bend moves to that corner's height. A straight arrow from the side keeps its
+    start, so its last segment can slope.
+    """
+    x, y = top_layer["x"], top_layer["y"]
+    w, h = top_layer["width"], top_layer["height"]
+    (px, py), (ex, ey) = pts[-2], pts[-1]
+    if abs(ex - px) <= abs(ey - py):
+        return pts[:-1] + [(ex, y - 4)]
+    cy = y + h / 2
+    end = (x - 4, cy) if px < ex else (x + w + 4, cy)
+    if len(pts) == 2:
+        return [pts[0], end]
+    return pts[:-2] + [(px, cy), end]
+
+
 def add_edges(
     scene: Scene,
     edges: list[Edge],
@@ -452,7 +474,7 @@ def add_edges(
     for edge in edges:
         pts = path_points(edge.path)
         if edge.dst in logos:
-            pts[-1] = (pts[-1][0], logos[edge.dst][1] - 4)
+            pts = enter_logo(pts, bound[edge.dst])
         if edge.src in logos:
             pts[0] = (pts[0][0], logos[edge.src][1] + logos[edge.src][3] + 4)
         x0, y0 = pts[0]
