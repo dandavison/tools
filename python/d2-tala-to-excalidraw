@@ -1,0 +1,589 @@
+#!/usr/bin/env -S uv run --script
+#
+# /// script
+# requires-python = ">=3.12"
+# dependencies = []
+# ///
+"""Convert a d2 diagram, laid out by TALA, into an Excalidraw scene.
+
+  d2-tala-to-excalidraw diagram.d2                  # writes diagram.excalidraw
+  d2-tala-to-excalidraw diagram.d2 -o out.excalidraw
+  d2-tala-to-excalidraw diagram.d2 -o - | excalidraw scenes create --name X --collection-id C --file -
+
+The tool renders the d2 file with `d2 --layout=tala` and reads the positions from the SVG, so
+the Excalidraw scene has TALA's layout. Shapes and arrows are redrawn in Excalidraw's style:
+- Rectangles, ovals and cylinders. A double border is two rectangles in one group. A cylinder
+  labelled "Redis" becomes the Redis logo; any other cylinder becomes a rounded rectangle.
+- Containers keep their label at the top or bottom, as d2 placed it, as free text
+  grouped with the container.
+- Dashed shapes and dashed arrows stay dashed. d2 colors are not copied.
+- Each arrow is bound to the shapes at its ends. Arrow labels are separate text elements,
+  shrunk to fit the box TALA gave them, and moved off their own arrow if they touch it.
+
+Other d2 shape types (person, cloud, hexagon, ...) and non-TALA edge curves are errors.
+"""
+
+import argparse
+import base64
+import html
+import itertools
+import json
+import random
+import re
+import subprocess
+import sys
+import tempfile
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+Element = dict[str, Any]
+Box = tuple[float, float, float, float]  # x, y, width, height
+
+DIGITS = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+CHAR_WIDTH = 0.52  # Excalifont width per character, as a fraction of the font size
+LEAF_FONT, CONTAINER_FONT, TOP_FONT, MIN_FONT = 15.0, 20.0, 24.0, 10.0
+TOP_FILL, FILL, LABEL_COLOR = "#e7f5ff", "#ffffff", "#495057"
+LABEL_CLEARANCE, LABEL_GAP = 12.0, 14.0
+LABEL_INSET = 12.0  # container labels, from the top or bottom edge
+
+# Roey Berman's hand-drawn Redis logo, scaled to a width of 1.
+REDIS_LOGO: list[dict[str, Any]] = json.loads("""[
+{"type": "diamond", "x": 0.0139, "y": 0.3176, "w": 0.9861, "h": 0.4057, "fill": "#c6302b"},
+{"type": "line", "x": 0.0078, "y": 0.5183, "w": 0.9822, "h": 0.2718, "fill": "#912626",
+ "points": [[0.0, 0.0], [0.0, 0.0347], [0.0205, 0.0675], [0.2095, 0.1525], [0.417, 0.2451],
+ [0.4994, 0.2718], [0.5741, 0.2469], [0.7853, 0.1591], [0.9604, 0.0731], [0.9822, 0.0377],
+ [0.9746, 0.0021], [0.8941, 0.0396], [0.5452, 0.1829], [0.4467, 0.1794], [0.0, 0.0]]},
+{"type": "line", "x": 0.0063, "y": 0.3665, "w": 0.9822, "h": 0.2718, "fill": "#912626",
+ "points": [[0.0, 0.0], [0.0, 0.0347], [0.0205, 0.0675], [0.2095, 0.1525], [0.417, 0.2451],
+ [0.4994, 0.2718], [0.5741, 0.2469], [0.7853, 0.1591], [0.9604, 0.0731], [0.9822, 0.0377],
+ [0.9746, 0.0021], [0.8941, 0.0396], [0.5452, 0.1829], [0.4467, 0.1794], [0.0, 0.0]]},
+{"type": "diamond", "x": 0.0078, "y": 0.1612, "w": 0.9861, "h": 0.4057, "fill": "#c6302b"},
+{"type": "diamond", "x": 0.0015, "y": 0.0, "w": 0.9861, "h": 0.4057, "fill": "#c6302b"},
+{"type": "line", "x": 0.0, "y": 0.2052, "w": 0.9822, "h": 0.2718, "fill": "#912626",
+ "points": [[0.0, 0.0], [0.0, 0.0347], [0.0205, 0.0675], [0.2095, 0.1525], [0.417, 0.2451],
+ [0.4994, 0.2718], [0.5741, 0.2469], [0.7853, 0.1591], [0.9604, 0.0731], [0.9822, 0.0377],
+ [0.9746, 0.0021], [0.8941, 0.0396], [0.5452, 0.1829], [0.4467, 0.1794], [0.0, 0.0]]},
+{"type": "ellipse", "x": 0.178, "y": 0.1539, "w": 0.2129, "h": 0.0938, "fill": "#ffffff"},
+{"type": "line", "x": 0.3748, "y": 0.2962, "w": 0.184, "h": 0.0866, "fill": "#ffffff",
+ "points": [[0.0, 0.0], [0.1367, 0.0457], [0.184, -0.0409], [0.0, 0.0]]},
+{"type": "line", "x": 0.4423, "y": 0.0619, "w": 0.1778, "h": 0.121, "fill": "#ffffff",
+ "points": [[0.0, 0.0], [0.017, 0.0374], [-0.0327, 0.0667], [0.0278, 0.0724], [0.0617, 0.112],
+ [0.0705, 0.0655], [0.145, 0.0547], [0.0814, 0.0351], [0.101, -0.009], [0.0474, 0.0155],
+ [0.0, 0.0]]},
+{"type": "line", "x": 0.7216, "y": 0.1501, "w": 0.23, "h": 0.092, "fill": "#912626",
+ "points": [[0.0, 0.0], [0.115, 0.046], [-0.0046, 0.092], [-0.115, 0.046], [0.0, 0.0]]},
+{"type": "line", "x": 0.7098, "y": 0.1473, "w": 0.0024, "h": 0.092, "fill": "#912626",
+ "points": [[0.0, 0.0], [0.0024, 0.092]]}
+]""")
+REDIS_WIDTH = 120.0
+
+
+@dataclass
+class Label:
+    x: float  # center
+    y: float  # baseline of the first line
+    lines: list[str]
+
+
+@dataclass
+class Shape:
+    ident: str
+    kind: str  # rectangle, ellipse, cylinder or text
+    boxes: list[Box]  # two boxes for a double border
+    dashed: bool
+    label: Label | None
+
+
+@dataclass
+class Edge:
+    src: str
+    dst: str
+    path: str
+    dashed: bool
+    start_head: bool
+    end_head: bool
+    label: Label | None
+
+
+class Scene:
+    def __init__(self) -> None:
+        self.rnd = random.Random(7)
+        self.elements: list[Element] = []
+
+    def new_id(self) -> str:
+        return "".join(self.rnd.choice(DIGITS) for _ in range(20))
+
+    def element(self, kind: str, box: Box, **fields: Any) -> Element:
+        x, y, w, h = box
+        e: Element = {
+            "id": self.new_id(),
+            "type": kind,
+            "x": x,
+            "y": y,
+            "width": w,
+            "height": h,
+            "angle": 0,
+            "strokeColor": "#1e1e1e",
+            "backgroundColor": "transparent",
+            "fillStyle": "solid",
+            "strokeWidth": 2,
+            "strokeStyle": "solid",
+            "roughness": 1,
+            "opacity": 100,
+            "groupIds": [],
+            "frameId": None,
+            "index": None,
+            "roundness": None,
+            "seed": self.rnd.randint(1, 2**31 - 1),
+            "version": 1,
+            "versionNonce": self.rnd.randint(1, 2**31 - 1),
+            "isDeleted": False,
+            "boundElements": [],
+            "updated": 1,
+            "created": 1,
+            "link": None,
+            "locked": False,
+        }
+        e.update(fields)
+        self.elements.append(e)
+        return e
+
+    def text(self, content: str, size: float, **fields: Any) -> Element:
+        lines = content.split("\n")
+        w = max(len(line) for line in lines) * size * CHAR_WIDTH
+        h = len(lines) * size * 1.25
+        text_fields: dict[str, Any] = {
+            "text": content,
+            "originalText": content,
+            "fontSize": size,
+            "baseFontSize": None,
+            "fontFamily": 5,
+            "textAlign": "center",
+            "verticalAlign": "middle",
+            "containerId": None,
+            "autoResize": True,
+            "lineHeight": 1.25,
+            "labelPosition": None,
+        }
+        text_fields.update(fields)
+        return self.element("text", (0, 0, w, h), **text_fields)
+
+    def document(self) -> dict[str, Any]:
+        for i, e in enumerate(self.elements):
+            e["index"] = "a" + DIGITS[i // 62 + 1] + DIGITS[i % 62]
+        return {
+            "type": "excalidraw",
+            "version": 2,
+            "source": "d2-tala-to-excalidraw",
+            "elements": self.elements,
+            "appState": {"gridSize": 20, "viewBackgroundColor": "#ffffff"},
+            "files": {},
+        }
+
+
+def render_svg(d2_file: Path) -> str:
+    with tempfile.TemporaryDirectory() as tmp:
+        out = Path(tmp) / "out.svg"
+        cmd = [
+            "d2",
+            "--layout=tala",
+            "--pad=0",
+            "--omit-version",
+            str(d2_file),
+            str(out),
+        ]
+        result = subprocess.run(cmd, check=False, capture_output=True, text=True)
+        if result.returncode != 0:
+            raise SystemExit(f"d2 failed:\n{result.stderr}")
+        return out.read_text()
+
+
+def decode_id(cls: str) -> str | None:
+    try:
+        ident = base64.b64decode(cls + "=" * (-len(cls) % 4)).decode()
+    except ValueError:
+        return None
+    return (
+        html.unescape(ident)
+        if ident and (ident[0].isalnum() or ident[0] == "(")
+        else None
+    )
+
+
+def parse_label(chunk: str) -> Label | None:
+    m = re.search(
+        r'<text x="([\d.-]+)" y="([\d.-]+)"[^>]*>(.*?)</text>', chunk, re.DOTALL
+    )
+    if not m:
+        return None
+    spans = re.findall(r"<tspan[^>]*>(.*?)</tspan>", m.group(3), re.DOTALL)
+    lines = [html.unescape(s) for s in spans] if spans else [html.unescape(m.group(3))]
+    return Label(float(m.group(1)), float(m.group(2)), lines)
+
+
+def parse_svg(svg: str) -> tuple[list[Shape], list[Edge], list[Box]]:
+    marks = []
+    for m in re.finditer(r'<g class="([A-Za-z0-9+/=]+)(?: [^"]*)?"', svg):
+        ident = decode_id(m.group(1))
+        if ident:
+            marks.append((m.start(), ident))
+    shapes, edges = [], []
+    for i, (pos, ident) in enumerate(marks):
+        chunk = svg[pos : marks[i + 1][0] if i + 1 < len(marks) else len(svg)]
+        body = chunk.split("<text")[0]
+        dashed = "stroke-dasharray" in body
+        if re.search(r"\) *\[\d+\]$", ident):
+            edges.append(parse_edge(ident, body, dashed, parse_label(chunk)))
+            continue
+        rects = [
+            (float(a), float(b), float(c), float(d))
+            for a, b, c, d in re.findall(
+                r'<rect x="([\d.-]+)" y="([\d.-]+)" width="([\d.]+)" height="([\d.]+)"',
+                body,
+            )
+        ]
+        ellipse = re.search(r"<ellipse([^>]*)>", body)
+        cylinder = re.search(r'<path d="(M [^"]* C [^"]* V [^"]*Z)"', body)
+        if rects:
+            kind, boxes = "rectangle", rects[:2]
+        elif ellipse:
+            attrs = dict(re.findall(r'(\w+)="([\d.-]+)"', ellipse.group(1)))
+            rx, ry, cx, cy = (float(attrs[k]) for k in ("rx", "ry", "cx", "cy"))
+            kind, boxes = "ellipse", [(cx - rx, cy - ry, 2 * rx, 2 * ry)]
+        elif cylinder:
+            pairs = [
+                (float(a), float(b))
+                for a, b in re.findall(r"(-?[\d.]+) (-?[\d.]+)", cylinder.group(1))
+            ]
+            xs, ys = [p[0] for p in pairs], [p[1] for p in pairs]
+            kind, boxes = (
+                "cylinder",
+                [(min(xs), min(ys), max(xs) - min(xs), max(ys) - min(ys))],
+            )
+        elif '<g class="shape"' not in body:
+            kind, boxes = "text", []
+        else:
+            raise SystemExit(
+                f"unsupported d2 shape for {ident!r}: "
+                "only rectangles, ovals, cylinders and text are converted"
+            )
+        shapes.append(Shape(ident, kind, boxes, dashed, parse_label(chunk)))
+    masks = [
+        (float(a), float(b), float(c), float(d))
+        for a, b, c, d in re.findall(
+            r'<rect x="([\d.-]+)" y="([\d.-]+)" width="([\d.]+)" height="([\d.]+)" '
+            r'fill="rgba\(0,0,0,0\.75\)"',
+            svg,
+        )
+    ]
+    return shapes, edges, masks
+
+
+def parse_edge(ident: str, body: str, dashed: bool, label: Label | None) -> Edge:
+    m = re.match(r"(?:(.*?)\.)?\((.+?) (->|<-|--|<->) (.+?)\) *\[\d+\]$", ident)
+    if not m:
+        raise SystemExit(f"cannot parse d2 edge id {ident!r}")
+    prefix = m.group(1) + "." if m.group(1) else ""
+    src, dst = prefix + m.group(2), prefix + m.group(4)
+    path = re.search(r'<path d="([^"]+)"[^>]*>', body)
+    if not path:
+        raise SystemExit(f"no path for d2 edge {ident!r}")
+    # The path runs from the first-named shape; its markers say which ends have arrowheads.
+    tag = path.group(0)
+    return Edge(
+        src,
+        dst,
+        path.group(1),
+        dashed,
+        "marker-start" in tag,
+        "marker-end" in tag,
+        label,
+    )
+
+
+def path_points(d: str) -> list[tuple[float, float]]:
+    tokens = re.findall(r"[A-Za-z]|-?[\d.]+", d)
+    arity = {"M": 2, "L": 2, "S": 4}
+    points: list[tuple[float, float]] = []
+    i, cmd = 0, ""
+    while i < len(tokens):
+        if tokens[i].isalpha():
+            cmd = tokens[i]
+            if cmd not in arity:
+                raise SystemExit(
+                    f"unsupported path command {cmd!r} in edge path {d!r}; use TALA"
+                )
+            i += 1
+            continue
+        vals = [float(v) for v in tokens[i : i + arity[cmd]]]
+        i += arity[cmd]
+        if cmd == "S":  # a rounded corner: keep the corner itself
+            points.append((vals[0], vals[1]))
+        points.append((vals[-2], vals[-1]))
+    simplified: list[tuple[float, float]] = []
+    for p in points:  # drop points in the middle of a straight run
+        if len(simplified) >= 2:
+            (ax, ay), (bx, by) = simplified[-2], simplified[-1]
+            if (bx - ax) * (p[1] - by) == (by - ay) * (p[0] - bx):
+                simplified[-1] = p
+                continue
+        if not simplified or simplified[-1] != p:
+            simplified.append(p)
+    return simplified
+
+
+def depth(ident: str) -> int:
+    return ident.count(".")
+
+
+def add_shapes(
+    scene: Scene, shapes: list[Shape]
+) -> tuple[dict[str, Element], dict[str, Box]]:
+    containers = {s.ident.rsplit(".", 1)[0] for s in shapes if "." in s.ident}
+    bound: dict[str, Element] = {}
+    logos: dict[str, Box] = {}
+    for s in sorted(shapes, key=lambda s: depth(s.ident)):
+        lines = s.label.lines if s.label else []
+        if s.kind == "text":
+            if s.label:
+                t = scene.text("\n".join(lines), LEAF_FONT)
+                t["x"], t["y"] = s.label.x - t["width"] / 2, s.label.y - LEAF_FONT
+            continue
+        x, y, w, h = s.boxes[0]
+        if s.kind == "cylinder" and lines == ["Redis"]:
+            logos[s.ident], bound[s.ident] = add_redis_logo(scene, x + w / 2, y)
+            continue
+        fill = "transparent" if s.dashed else TOP_FILL if depth(s.ident) == 0 else FILL
+        kind = "ellipse" if s.kind == "ellipse" else "rectangle"
+        shape = scene.element(
+            kind,
+            s.boxes[0],
+            backgroundColor=fill,
+            roundness={"type": 3} if kind == "rectangle" else {"type": 2},
+            strokeStyle="dashed" if s.dashed else "solid",
+        )
+        bound[s.ident] = shape
+        group: str | None = None
+        if len(s.boxes) > 1:
+            group = scene.new_id()
+            shape["groupIds"] = [group]
+            scene.element(
+                "rectangle", s.boxes[1], roundness={"type": 3}, groupIds=[group]
+            )
+        if not s.label:
+            continue
+        if s.ident in containers:
+            # Excalidraw keeps bound text 5 px from the edge, so a container's label is free
+            # text, inset further and grouped with the container.
+            if group is None:
+                group = scene.new_id()
+                shape["groupIds"] = [group]
+            size = TOP_FONT if depth(s.ident) == 0 else CONTAINER_FONT
+            t = scene.text("\n".join(lines), size, groupIds=[group])
+            t["x"] = x + w / 2 - t["width"] / 2
+            if s.label.y < y + h / 2:
+                t["y"] = y + LABEL_INSET
+            else:
+                t["y"] = y + h - LABEL_INSET - t["height"]
+            continue
+        longest = max(len(line) for line in lines)
+        size = min(LEAF_FONT, max(MIN_FONT, (w - 12) / (longest * CHAR_WIDTH)))
+        t = scene.text(
+            "\n".join(lines),
+            round(size, 1),
+            containerId=shape["id"],
+            groupIds=[group] if group else [],
+        )
+        t["x"], t["y"] = x + w / 2 - t["width"] / 2, y + h / 2 - t["height"] / 2
+        shape["boundElements"].append({"type": "text", "id": t["id"]})
+    return bound, logos
+
+
+def add_redis_logo(scene: Scene, center_x: float, top: float) -> tuple[Box, Element]:
+    """Draw the logo; return its box and its top layer, which arrows bind to."""
+    k = REDIS_WIDTH
+    left = center_x - k / 2
+    group = scene.new_id()
+    height = 0.0
+    top_layer: Element | None = None
+    for part in REDIS_LOGO:
+        fields: dict[str, Any] = {
+            "backgroundColor": part["fill"],
+            "strokeWidth": 1,
+            "groupIds": [group],
+        }
+        if part["type"] == "line":
+            fields["points"] = [[px * k, py * k] for px, py in part["points"]]
+            fields.update(
+                startBinding=None,
+                endBinding=None,
+                startArrowhead=None,
+                endArrowhead=None,
+                polygon=False,
+            )
+        box = (left + part["x"] * k, top + part["y"] * k, part["w"] * k, part["h"] * k)
+        e = scene.element(part["type"], box, **fields)
+        if part["type"] == "diamond" and part["y"] == 0.0:
+            top_layer = e
+        height = max(height, (part["y"] + part["h"]) * k)
+    label = scene.text("Redis", CONTAINER_FONT, groupIds=[group])
+    label["x"], label["y"] = center_x - label["width"] / 2, top + height + 8
+    if top_layer is None:
+        raise SystemExit("REDIS_LOGO has no top diamond")
+    return (left, top, k, height), top_layer
+
+
+def fixed_point(e: Element, p: tuple[float, float]) -> list[float]:
+    fx = (p[0] - e["x"]) / e["width"]
+    fy = (p[1] - e["y"]) / e["height"]
+    return [min(max(fx, 0.0), 1.0), min(max(fy, 0.0), 1.0)]
+
+
+def add_edges(
+    scene: Scene,
+    edges: list[Edge],
+    masks: list[Box],
+    bound: dict[str, Element],
+    logos: dict[str, Box],
+    obstacles: list[Box],
+) -> None:
+    labels: list[tuple[Element, list[tuple[float, float]]]] = []
+    for edge in edges:
+        pts = path_points(edge.path)
+        if edge.dst in logos:
+            pts[-1] = (pts[-1][0], logos[edge.dst][1] - 4)
+        if edge.src in logos:
+            pts[0] = (pts[0][0], logos[edge.src][1] + logos[edge.src][3] + 4)
+        x0, y0 = pts[0]
+        rel = [[px - x0, py - y0] for px, py in pts]
+        xs, ys = [p[0] for p in rel], [p[1] for p in rel]
+        arrow = scene.element(
+            "arrow",
+            (x0, y0, max(xs) - min(xs), max(ys) - min(ys)),
+            points=rel,
+            strokeStyle="dashed" if edge.dashed else "solid",
+            startBinding=None,
+            endBinding=None,
+            startArrowhead="arrow" if edge.start_head else None,
+            endArrowhead="arrow" if edge.end_head else None,
+            elbowed=False,
+        )
+        for ident, key, p in (
+            (edge.src, "startBinding", pts[0]),
+            (edge.dst, "endBinding", pts[-1]),
+        ):
+            target = bound.get(ident)
+            if target:
+                arrow[key] = {
+                    "elementId": target["id"],
+                    "mode": "orbit",
+                    "fixedPoint": fixed_point(target, p),
+                }
+                target["boundElements"].append({"type": "arrow", "id": arrow["id"]})
+        if edge.label:
+            labels.append((add_edge_label(scene, edge.label, masks), pts))
+    if not labels:
+        return
+    size = min(t["fontSize"] for t, _ in labels)  # one size for every arrow label
+    for t, pts in labels:
+        cx, cy = t["x"] + t["width"] / 2, t["y"] + t["height"] / 2
+        lines = t["text"].split("\n")
+        t["fontSize"] = size
+        t["width"] = max(len(line) for line in lines) * size * CHAR_WIDTH
+        t["height"] = len(lines) * size * 1.25
+        t["x"], t["y"] = cx - t["width"] / 2, cy - t["height"] / 2
+        clear_own_arrow(t, pts)
+        clear_boxes(t, obstacles)
+
+
+def add_edge_label(scene: Scene, label: Label, masks: list[Box]) -> Element:
+    # TALA placed the label in this box, clear of other lines; shrink the text to fit it.
+    rx, ry, rw, rh = min(
+        masks, key=lambda r: abs(r[0] + r[2] / 2 - label.x) + abs(r[1] - label.y)
+    )
+    longest = max(len(line) for line in label.lines)
+    size = round(min(LEAF_FONT, max(MIN_FONT, rw / (longest * CHAR_WIDTH))), 1)
+    t = scene.text("\n".join(label.lines), size, strokeColor=LABEL_COLOR)
+    t["x"], t["y"] = rx + rw / 2 - t["width"] / 2, ry + rh / 2 - t["height"] / 2
+    return t
+
+
+def clear_boxes(t: Element, boxes: list[Box]) -> None:
+    """Move a label sideways off any shape it crowds."""
+    c = LABEL_CLEARANCE
+    for bx, by, bw, bh in boxes:
+        x0, y0, x1, y1 = t["x"], t["y"], t["x"] + t["width"], t["y"] + t["height"]
+        if x1 > bx - c and x0 < bx + bw + c and y1 > by - c and y0 < by + bh + c:
+            if (x0 + x1) / 2 >= bx + bw / 2:
+                t["x"] = bx + bw + LABEL_GAP
+            else:
+                t["x"] = bx - LABEL_GAP - t["width"]
+
+
+def clear_own_arrow(t: Element, pts: list[tuple[float, float]]) -> None:
+    """d2 hides the line under a label; Excalidraw can't, so move the label off its line."""
+    for (ax, ay), (bx, by) in itertools.pairwise(pts):
+        x0, y0, x1, y1 = t["x"], t["y"], t["x"] + t["width"], t["y"] + t["height"]
+        c = LABEL_CLEARANCE
+        if (
+            ax == bx
+            and min(ay, by) < y1
+            and max(ay, by) > y0
+            and x0 - c <= ax <= x1 + c
+        ):
+            if ax <= (x0 + x1) / 2:
+                t["x"] = ax + LABEL_GAP
+            else:
+                t["x"] = ax - LABEL_GAP - t["width"]
+        elif (
+            ay == by
+            and min(ax, bx) < x1
+            and max(ax, bx) > x0
+            and y0 - c <= ay <= y1 + c
+        ):
+            if ay >= (y0 + y1) / 2:
+                t["y"] = ay - LABEL_GAP - t["height"]
+            else:
+                t["y"] = ay + LABEL_GAP
+
+
+def convert(d2_file: Path) -> dict[str, Any]:
+    shapes, edges, masks = parse_svg(render_svg(d2_file))
+    scene = Scene()
+    bound, logos = add_shapes(scene, shapes)
+    containers = {s.ident.rsplit(".", 1)[0] for s in shapes if "." in s.ident}
+    obstacles = [
+        (e["x"], e["y"], e["width"], e["height"])
+        for ident, e in bound.items()
+        if ident not in containers and ident not in logos
+    ] + list(logos.values())
+    add_edges(scene, edges, masks, bound, logos, obstacles)
+    return scene.document()
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("d2_file", type=Path)
+    ap.add_argument(
+        "-o",
+        "--output",
+        help="output file, or - for stdout (default: the input path with .excalidraw)",
+    )
+    args = ap.parse_args()
+    doc = json.dumps(convert(args.d2_file), indent=1)
+    if args.output == "-":
+        sys.stdout.write(doc + "\n")
+    else:
+        out = (
+            Path(args.output)
+            if args.output
+            else args.d2_file.with_suffix(".excalidraw")
+        )
+        out.write_text(doc + "\n")
+        print(out, file=sys.stderr)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
