@@ -13,7 +13,8 @@
 The tool renders the d2 file with `d2 --layout=tala` and reads the positions from the SVG, so
 the Excalidraw scene has TALA's layout. Shapes and arrows are redrawn in Excalidraw's style:
 - Rectangles, ovals and cylinders. A double border is two rectangles in one group. A cylinder
-  labelled "Redis" becomes the Redis logo; any other cylinder becomes a rounded rectangle.
+  or image (`shape: image`) labelled "Redis" becomes Roey's hand-drawn Redis logo; any other
+  cylinder becomes a rounded rectangle, and any other image is an error.
 - Containers keep their label at the top or bottom, as d2 placed it, as free text
   grouped with the container.
 - Dashed shapes and dashed arrows stay dashed. d2 colors are not copied.
@@ -89,7 +90,7 @@ class Label:
 @dataclass
 class Shape:
     ident: str
-    kind: str  # rectangle, ellipse, cylinder or text
+    kind: str  # rectangle, ellipse, cylinder, image or text
     boxes: list[Box]  # two boxes for a double border
     dashed: bool
     label: Label | None
@@ -245,6 +246,10 @@ def parse_svg(svg: str) -> tuple[list[Shape], list[Edge], list[Box]]:
         ]
         ellipse = re.search(r"<ellipse([^>]*)>", body)
         cylinder = re.search(r'<path d="(M [^"]* C [^"]* V [^"]*Z)"', body)
+        image = re.search(
+            r'<image [^>]*x="([\d.-]+)" y="([\d.-]+)" width="([\d.]+)" height="([\d.]+)"',
+            body,
+        )
         if rects:
             kind, boxes = "rectangle", rects[:2]
         elif ellipse:
@@ -261,6 +266,9 @@ def parse_svg(svg: str) -> tuple[list[Shape], list[Edge], list[Box]]:
                 "cylinder",
                 [(min(xs), min(ys), max(xs) - min(xs), max(ys) - min(ys))],
             )
+        elif image:
+            ix, iy, iw, ih = (float(v) for v in image.groups())
+            kind, boxes = "image", [(ix, iy, iw, ih)]
         elif '<g class="shape"' not in body:
             kind, boxes = "text", []
         else:
@@ -351,9 +359,14 @@ def add_shapes(
                 t["x"], t["y"] = s.label.x - t["width"] / 2, s.label.y - LEAF_FONT
             continue
         x, y, w, h = s.boxes[0]
-        if s.kind == "cylinder" and lines == ["Redis"]:
+        if s.kind in ("cylinder", "image") and lines == ["Redis"]:
             logos[s.ident], bound[s.ident] = add_redis_logo(scene, x + w / 2, y)
             continue
+        if s.kind == "image":
+            raise SystemExit(
+                f"unsupported d2 image for {s.ident!r}: only an image labelled "
+                '"Redis" is converted'
+            )
         fill = "transparent" if s.dashed else TOP_FILL if depth(s.ident) == 0 else FILL
         kind = "ellipse" if s.kind == "ellipse" else "rectangle"
         shape = scene.element(
