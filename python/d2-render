@@ -9,28 +9,59 @@
   d2-render < diagram.d2 > diagram.svg     # SVG that follows prefers-color-scheme
   d2-render --png < diagram.d2 > diagram.png  # light theme only
 
+A diagram selects a theme with `theme: <name>` in `vars.d2-config.data`; the default is
+`plain`. A theme here adds the render settings that d2 source can't express: fonts, and
+whether the SVG switches to a dark theme. Its colours and shape styles are in the diagram.
+
 Errors go to stderr with a nonzero exit.
 """
 
 import argparse
+import re
 import secrets
 import subprocess
 import sys
 import tempfile
+from dataclasses import dataclass
+from pathlib import Path
 
 LAYOUT = "tala"
-DARK_THEME = 200  # Dark Mauve
 FLAGS = ["--pad=20", "--scale=1", "--timeout=20"]
+THEMES_DIR = Path(__file__).resolve().with_name("d2-themes")
+
+
+@dataclass(frozen=True)
+class Theme:
+    # Used for regular, italic, bold and semibold text; None keeps d2's Source Sans Pro.
+    font: Path | None
+    # The d2 theme the SVG switches to on prefers-color-scheme: dark; None stays light.
+    dark_theme: int | None
+
+
+THEMES = {
+    "plain": Theme(font=None, dark_theme=200),  # Dark Mauve
+    # Excalidraw's look. It stays light in dark mode, as an Excalidraw drawing does.
+    "sketch": Theme(
+        font=THEMES_DIR / "sketch" / "Excalifont-Regular.ttf", dark_theme=None
+    ),
+}
+DEFAULT_THEME = "plain"
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--png", action="store_true", help="render PNG instead of SVG")
     args = ap.parse_args()
+    source = sys.stdin.read()
+    try:
+        theme = declared_theme(source)
+    except ValueError as err:
+        print(f"d2-render: {err}", file=sys.stderr)
+        return 2
     if args.png:
-        result = render_png(sys.stdin.read())
+        result = render_png(source, theme)
     else:
-        result = render_svg(sys.stdin.read())
+        result = render_svg(source, theme)
     if result.returncode != 0:
         sys.stderr.buffer.write(result.stderr)
         return result.returncode
@@ -38,22 +69,43 @@ def main() -> int:
     return 0
 
 
-def render_svg(source: str) -> subprocess.CompletedProcess[bytes]:
-    # The SVG switches to the dark theme on prefers-color-scheme. A random salt keeps
-    # element IDs unique when several diagrams share one HTML page.
-    return run(
-        source,
-        [
-            f"--dark-theme={DARK_THEME}",
-            f"--salt={secrets.token_hex(4)}",
-            "--no-xml-tag",
-        ],
-        "svg",
-    )
+def declared_theme(source: str) -> Theme:
+    """Return the theme named by the first `theme:` line after `d2-config`, or the default.
+
+    This scans the text rather than parsing d2, so a `theme:` key that isn't in
+    `d2-config.data` but follows `d2-config` is taken as the theme too.
+    """
+    config = source.find("d2-config")
+    if config < 0:
+        return THEMES[DEFAULT_THEME]
+    match = re.search(r"^\s*theme:\s*([\w-]+)\s*$", source[config:], re.MULTILINE)
+    if match is None:
+        return THEMES[DEFAULT_THEME]
+    name = match.group(1)
+    if name not in THEMES:
+        raise ValueError(f"unknown theme {name!r}; known themes: {', '.join(THEMES)}")
+    return THEMES[name]
 
 
-def render_png(source: str) -> subprocess.CompletedProcess[bytes]:
-    return run(source, [], "png")
+def theme_flags(theme: Theme) -> list[str]:
+    if theme.font is None:
+        return []
+    return [
+        f"--font-{style}={theme.font}"
+        for style in ("regular", "italic", "bold", "semibold")
+    ]
+
+
+def render_svg(source: str, theme: Theme) -> subprocess.CompletedProcess[bytes]:
+    # A random salt keeps element IDs unique when several diagrams share one HTML page.
+    flags = [f"--salt={secrets.token_hex(4)}", "--no-xml-tag"]
+    if theme.dark_theme is not None:
+        flags.append(f"--dark-theme={theme.dark_theme}")
+    return run(source, theme_flags(theme) + flags, "svg")
+
+
+def render_png(source: str, theme: Theme) -> subprocess.CompletedProcess[bytes]:
+    return run(source, theme_flags(theme), "png")
 
 
 def run(source: str, flags: list[str], fmt: str) -> subprocess.CompletedProcess[bytes]:
