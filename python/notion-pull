@@ -1,0 +1,115 @@
+#!/usr/bin/env -S uv run --script
+#
+# /// script
+# requires-python = ">=3.12"
+# dependencies = []
+# ///
+"""Write a Notion page to a local Markdown file, to edit it there and push it back
+with `notion-push <file>`.
+
+Usage:
+  notion-pull <file> [<notion-url>] [--comments] [--profile "Profile 1"]
+
+The page's URL is kept in the file's frontmatter as `notion-url`, so after the
+first pull the URL can be omitted. The file is overwritten with the page as
+Notion has it now.
+
+With --comments, the page's Notion comments are imported into delta tui's
+workspace threads on the file (`delta tui threads import`), anchored by the text
+they quote. Re-importing updates the same threads rather than duplicating them.
+"""
+
+import argparse
+import re
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from typing import NoReturn
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Write a Notion page to a Markdown file.")
+    ap.add_argument("file", type=Path, help="Markdown file to write")
+    ap.add_argument("url", nargs="?", help="Notion page URL (default: from the file)")
+    ap.add_argument(
+        "--comments",
+        action="store_true",
+        help="import Notion comments into delta tui's threads on the file",
+    )
+    ap.add_argument("--profile", help='Chrome profile, e.g. "Profile 1"')
+    args = ap.parse_args()
+
+    file: Path = args.file.resolve()
+    url = args.url or notion_url_of(file)
+    if not url:
+        die(f"no URL given and no `notion-url` in the frontmatter of {args.file}")
+
+    fetch = ["notion-fetch", url]
+    if args.profile:
+        fetch += ["--profile", args.profile]
+    with tempfile.TemporaryDirectory(prefix="notion-pull-") as tmp:
+        comments = Path(tmp) / "comments.json"
+        fetch += ["--comments-json", str(comments)] if args.comments else ["--no-comments"]
+        markdown = run(fetch)
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text(f"---\nnotion-url: {url}\n---\n\n{markdown}")
+        if args.comments:
+            import_comments(file, comments)
+    return 0
+
+
+def notion_url_of(file: Path) -> str | None:
+    if not file.is_file():
+        return None
+    text = file.read_text()
+    if not text.startswith("---\n"):
+        return None
+    end = text.find("\n---\n", 3)
+    if end == -1:
+        return None
+    match = re.search(r"^notion-url:\s*(\S+)\s*$", text[4:end], re.MULTILINE)
+    return match.group(1) if match else None
+
+
+def import_comments(file: Path, comments: Path) -> None:
+    """Workspace threads belong to the git worktree's root, or outside git to the
+    directory `delta tui <file>` uses, the file's parent."""
+    top = subprocess.run(
+        ["git", "-C", str(file.parent), "rev-parse", "--show-toplevel"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if top.returncode == 0:
+        root = Path(top.stdout.strip())
+        target: list[str] = ["--workspace"]
+    else:
+        root = file.parent
+        target = ["--root", str(root)]
+    path = str(file.relative_to(root))
+    with comments.open() as stdin:
+        result = subprocess.run(
+            ["delta", "tui", "threads", "import", *target, "--path", path],
+            stdin=stdin,
+            cwd=root,
+            check=False,
+        )
+    if result.returncode != 0:
+        die("delta tui threads import failed")
+
+
+def run(cmd: list[str]) -> str:
+    result = subprocess.run(cmd, stdout=subprocess.PIPE, text=True, check=False)
+    if result.returncode != 0:
+        die(f"{cmd[0]} failed")
+    return result.stdout
+
+
+def die(msg: str) -> NoReturn:
+    print(f"error: {msg}", file=sys.stderr)
+    sys.exit(1)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -14,6 +14,11 @@ Markdown" menu item, and the inverse of notion-fetch.
 
 Usage:
   gh-issue-fetch 42 | notion-push [--parent <notion-url> | --page <notion-url>] [--title TITLE]
+  notion-push <file>
+
+Given a file, notion-push reads the Markdown from it, takes media paths relative
+to its directory, and replaces the content of the page in its frontmatter's
+`notion-url` (as notion-pull writes it).
 
 Prints the new page's URL. The title comes from --title, else the YAML
 frontmatter `title`, else the first H1; frontmatter is dropped, as is a leading
@@ -75,6 +80,12 @@ def main() -> int:
     ap = argparse.ArgumentParser(
         description="Create a Notion page from Markdown on stdin."
     )
+    ap.add_argument(
+        "file",
+        nargs="?",
+        type=Path,
+        help="Markdown file with `notion-url` in its frontmatter (default: stdin)",
+    )
     ap.add_argument("--parent", default=DEFAULT_PARENT, help="parent Notion page URL")
     ap.add_argument(
         "--page",
@@ -122,9 +133,19 @@ def main() -> int:
         print(page_url(page_id))
         return 0
 
-    markdown = sys.stdin.read()
+    if args.file:
+        markdown = args.file.read_text()
+        if args.page:
+            die("give a file or --page, not both")
+        args.page = split_frontmatter(markdown)[0].get("notion-url")
+        if not args.page:
+            die(f"no `notion-url` in the frontmatter of {args.file}")
+        if args.base_dir == ".":
+            args.base_dir = str(args.file.parent)
+    else:
+        markdown = sys.stdin.read()
     if not markdown.strip():
-        die("no markdown on stdin")
+        die("no markdown to push")
     title, body = title_and_body(markdown, args.title)
     markers = Markers(f"NOTIONPUSH{uuid.uuid4().hex[:8]}")
     body = markers.mark_details(body)
