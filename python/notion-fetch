@@ -15,6 +15,7 @@ Usage:
   notion-fetch <notion-url> [--recursive] [--profile "Profile 1"]
   notion-fetch <notion-url> --no-comments
   notion-fetch <notion-url> --comments-json <path|->
+  notion-fetch <notion-url> --media-dir <dir>
   notion-fetch --metadata <notion-url>... [--profile "Profile 1"]
 
 Notion's export omits comments, so the page's comment threads are fetched
@@ -22,6 +23,13 @@ separately from the private record API and appended (unless --no-comments or
 --comments-json is given). With --comments-json <path>, comments are written as
 JSON for `delta tui review import` instead of appended; with `--comments-json -`,
 only the comments JSON is printed to stdout without running the export.
+
+Notion's export puts the page's uploaded images and files beside its Markdown.
+Without --media-dir they are dropped, and the Markdown's links to them are
+broken. With --media-dir <dir>, they are written to <dir>, with every character
+other than letters, digits, `.`, `_` and `-` in their names replaced by `-`, and
+the links point there. <dir> is relative to the current directory, so run
+notion-fetch in the directory the Markdown will be written to.
 
 With --metadata, it prints no content: for each URL, in order, a JSON object
 with the page's id (32 hex digits), title, created and updated times (RFC 3339)
@@ -86,6 +94,11 @@ def main() -> int:
         help="write structured comments JSON (for `delta tui review import`) to PATH, or `-` for stdout only (skips markdown export)",
     )
     ap.add_argument(
+        "--media-dir",
+        type=Path,
+        help="write the page's images and files here and link to them (default: drop them)",
+    )
+    ap.add_argument(
         "--profile", help='Chrome profile, e.g. "Profile 1" (default: Default)'
     )
     ap.add_argument("--timeout", type=int, default=180, help="export wait, seconds")
@@ -113,7 +126,7 @@ def main() -> int:
     log(f"export {output_key} enqueued for block {block_id}")
     export_url = poll_export(output_key, space_id, token, args.timeout)
     log(f"downloading {export_url}")
-    sys.stdout.write(markdown_from_zip(download(export_url, cookies)))
+    sys.stdout.write(markdown_from_zip(download(export_url, cookies), args.media_dir))
     if args.comments_json:
         Path(args.comments_json).write_text(
             json.dumps(comments_json(block_id, token), indent=2) + "\n"
@@ -355,15 +368,55 @@ def download(url: str, cookies: dict[str, str]) -> bytes:
         return resp.read()
 
 
-def markdown_from_zip(data: bytes) -> str:
+def markdown_from_zip(data: bytes, media_dir: Path | None) -> str:
     zf = zipfile.ZipFile(io.BytesIO(data))
     names = sorted(n for n in zf.namelist() if n.lower().endswith(".md"))
     if not names:
         die(f"no markdown in export zip (entries: {zf.namelist()[:10]})")
     docs = [fold_table_rows(inline_databases(zf, n)) for n in names]
+    if media_dir is not None:
+        written: dict[Path, str] = {}
+        docs = [
+            extract_media(zf, n, d, media_dir, written) for n, d in zip(names, docs)
+        ]
     if len(docs) == 1:
         return docs[0]
     return "\n\n\n".join(f"<!-- {n} -->\n\n{d}" for n, d in zip(names, docs))
+
+
+def extract_media(
+    zf: zipfile.ZipFile,
+    md_name: str,
+    md: str,
+    media_dir: Path,
+    written: dict[Path, str],
+) -> str:
+    """Write each zip entry that `md` links to, other than Markdown and CSV, to
+    `media_dir`, and link to it there. The entry's path, relative to the Markdown,
+    loses its first directory, which is the page's own, named after its title. `written` maps
+    each file written to its entry, so two entries can't take the same name."""
+    entries = set(zf.namelist())
+
+    def relink(match: re.Match[str]) -> str:
+        href = match.group(2)
+        entry = posixpath.normpath(
+            posixpath.join(posixpath.dirname(md_name), urllib.parse.unquote(href))
+        )
+        if entry not in entries or entry.lower().endswith((".md", ".csv")):
+            return match.group(0)
+        parts = posixpath.relpath(entry, posixpath.dirname(md_name) or ".").split("/")
+        target = media_dir.joinpath(*map(safe_name, parts[1:] or parts))
+        if written.setdefault(target, entry) != entry:
+            die(f"{written[target]} and {entry} would both be written to {target}")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(zf.read(entry))
+        return f"{match.group(1)}{target.as_posix()}{match.group(3)}"
+
+    return re.sub(r"(!?\[[^\]]*\]\()([^)\s]+)(\))", relink, md)
+
+
+def safe_name(name: str) -> str:
+    return re.sub(r"[^A-Za-z0-9._-]", "-", name)
 
 
 def inline_databases(zf: zipfile.ZipFile, md_name: str) -> str:

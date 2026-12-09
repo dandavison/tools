@@ -13,7 +13,9 @@ Usage:
 
 The page's URL is kept in the file's frontmatter as `notion-url`, so after the
 first pull the URL can be omitted. The file is overwritten with the page as
-Notion has it now.
+Notion has it now. The page's images and files are written to a directory
+beside the file, named after it (`docs/plan/` for `docs/plan.md`), and linked
+from there, so `notion-push <file>` uploads them again.
 
 With --comments, the page's Notion comments are imported into delta tui's
 workspace threads on the file (`delta tui threads import`), anchored by the text
@@ -53,14 +55,14 @@ def main() -> int:
     if not url:
         die(f"no URL given and no `notion-url` in the frontmatter of {given_file}")
 
-    fetch = ["notion-fetch", url]
+    fetch = ["notion-fetch", url, "--media-dir", file.stem]
     if args.profile:
         fetch += ["--profile", args.profile]
     with tempfile.TemporaryDirectory(prefix="notion-pull-") as tmp:
         comments = Path(tmp) / "comments.json"
         fetch += ["--comments-json", str(comments)] if args.comments else ["--no-comments"]
-        markdown = run(fetch)
         file.parent.mkdir(parents=True, exist_ok=True)
+        markdown = run(fetch, cwd=file.parent)
         file.write_text(f"---\nnotion-url: {url}\n---\n\n{markdown}")
         if args.comments:
             import_comments(file, comments)
@@ -107,8 +109,10 @@ def import_comments(file: Path, comments: Path) -> None:
         die("delta tui threads import failed")
 
 
-def run(cmd: list[str]) -> str:
-    result = subprocess.run(cmd, stdout=subprocess.PIPE, text=True, check=False)
+def run(cmd: list[str], cwd: Path) -> str:
+    result = subprocess.run(
+        cmd, stdout=subprocess.PIPE, text=True, cwd=cwd, check=False
+    )
     if result.returncode != 0:
         die(f"{cmd[0]} failed")
     return result.stdout
