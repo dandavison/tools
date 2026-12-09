@@ -8,7 +8,8 @@
 with `notion-push <file>`.
 
 Usage:
-  notion-pull <file> [<notion-url>] [--comments] [--profile "Profile 1"]
+  notion-pull <notion-url> <file> [--comments] [--profile "Profile 1"]
+  notion-pull <file> [--comments] [--profile "Profile 1"]
 
 The page's URL is kept in the file's frontmatter as `notion-url`, so after the
 first pull the URL can be omitted. The file is overwritten with the page as
@@ -30,8 +31,12 @@ from typing import NoReturn
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="Write a Notion page to a Markdown file.")
-    ap.add_argument("file", type=Path, help="Markdown file to write")
-    ap.add_argument("url", nargs="?", help="Notion page URL (default: from the file)")
+    ap.add_argument(
+        "args",
+        nargs="+",
+        metavar="[notion-url] file",
+        help="Notion page URL (default: from the file), then the Markdown file to write",
+    )
     ap.add_argument(
         "--comments",
         action="store_true",
@@ -40,10 +45,13 @@ def main() -> int:
     ap.add_argument("--profile", help='Chrome profile, e.g. "Profile 1"')
     args = ap.parse_args()
 
-    file: Path = args.file.resolve()
-    url = args.url or notion_url_of(file)
+    if len(args.args) > 2:
+        die("give a Notion URL and a file, or just a file")
+    *given_url, given_file = args.args
+    file = Path(given_file).resolve()
+    url = given_url[0] if given_url else notion_url_of(file)
     if not url:
-        die(f"no URL given and no `notion-url` in the frontmatter of {args.file}")
+        die(f"no URL given and no `notion-url` in the frontmatter of {given_file}")
 
     fetch = ["notion-fetch", url]
     if args.profile:
