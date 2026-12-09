@@ -249,6 +249,8 @@ def split_frontmatter(markdown: str) -> tuple[dict[str, str], str]:
         return {}, markdown
     fields = {}
     for line in markdown[4:end].splitlines():
+        if line[:1].isspace():
+            continue
         key, sep, value = line.partition(":")
         if sep:
             fields[key.strip()] = unquote(value.strip())
@@ -286,8 +288,8 @@ def unwrap_paragraphs(md: str) -> str:
     CommonMark soft wrap, so a paragraph or list item that's been word-wrapped
     across physical lines (for readable diffs) shows up as a stack of short,
     oddly-justified lines. Join such wrapped lines back onto the paragraph's or
-    list item's own line, leaving blank lines, headings, blockquotes, tables, and
-    fenced code untouched."""
+    list item's own line, keeping that line's indentation, and leave blank lines,
+    headings, blockquotes, tables, and fenced code untouched."""
     out: list[str] = []
     para: list[str] = []
     fenced = False
@@ -314,7 +316,8 @@ def unwrap_paragraphs(md: str) -> str:
             continue
         if LIST_ITEM_RE.match(line):
             flush()
-        para.append(line.strip())
+        # The first line keeps its indentation, which nests it under a list item.
+        para.append(line.strip() if para else line.rstrip())
     flush()
     return "\n".join(out)
 
