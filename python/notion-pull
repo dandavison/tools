@@ -60,13 +60,22 @@ def main() -> int:
         fetch += ["--profile", args.profile]
     with tempfile.TemporaryDirectory(prefix="notion-pull-") as tmp:
         comments = Path(tmp) / "comments.json"
-        fetch += ["--comments-json", str(comments)] if args.comments else ["--no-comments"]
+        fetch += (
+            ["--comments-json", str(comments)] if args.comments else ["--no-comments"]
+        )
         file.parent.mkdir(parents=True, exist_ok=True)
         markdown = run(fetch, cwd=file.parent)
-        file.write_text(f"---\nnotion-url: {url}\n---\n\n{markdown}")
+        file.write_text(with_notion_url(markdown, url))
         if args.comments:
             import_comments(file, comments)
     return 0
+
+
+def with_notion_url(markdown: str, url: str) -> str:
+    """Add `notion-url` to the Markdown's frontmatter, creating it if needed."""
+    if markdown.startswith("---\n"):
+        return f"---\nnotion-url: {url}\n{markdown[4:]}"
+    return f"---\nnotion-url: {url}\n---\n\n{markdown}"
 
 
 def notion_url_of(file: Path) -> str | None:

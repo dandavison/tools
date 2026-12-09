@@ -31,6 +31,16 @@ other than letters, digits, `.`, `_` and `-` in their names replaced by `-`, and
 the links point there. <dir> is relative to the current directory, so run
 notion-fetch in the directory the Markdown will be written to.
 
+Notion's export renders a toggle heading as a plain heading followed by its
+children. notion-fetch exports each toggle heading block on its own to find its
+children, and wraps the heading and children in <details>, which notion-push turns
+back into a toggle heading. This costs one more export per toggle heading. It is not
+done with --recursive, and plain toggles are left as Notion exports them, as list
+items.
+
+A database row's properties are written as YAML frontmatter, under
+`notion-properties`, rather than as the paragraph after the title.
+
 With --metadata, it prints no content: for each URL, in order, a JSON object
 with the page's id (32 hex digits), title, created and updated times (RFC 3339)
 and the pages it links to, from the private record API. A page's own
@@ -122,11 +132,23 @@ def main() -> int:
         return 0
 
     space_id = block_space_id(block_id, token)
-    output_key = enqueue_export(block_id, space_id, token, args.recursive)
-    log(f"export {output_key} enqueued for block {block_id}")
-    export_url = poll_export(output_key, space_id, token, args.timeout)
-    log(f"downloading {export_url}")
-    sys.stdout.write(markdown_from_zip(download(export_url, cookies), args.media_dir))
+    blocks = load_page_records(block_id, token).get("block", {})
+    toggles = [] if args.recursive else toggle_headings(blocks, block_id)
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        toggle_exports = list(
+            pool.map(
+                lambda t: export_zip(t[1], space_id, cookies, False, args.timeout),
+                toggles,
+            )
+        )
+    markdown = markdown_from_zip(
+        export_zip(block_id, space_id, cookies, args.recursive, args.timeout),
+        args.media_dir,
+        [(level, single_markdown(z)) for (level, _), z in zip(toggles, toggle_exports)],
+    )
+    if (blocks.get(block_id) or {}).get("parent_table") == "collection":
+        markdown = properties_to_frontmatter(markdown)
+    sys.stdout.write(markdown)
     if args.comments_json:
         Path(args.comments_json).write_text(
             json.dumps(comments_json(block_id, token), indent=2) + "\n"
@@ -368,12 +390,109 @@ def download(url: str, cookies: dict[str, str]) -> bytes:
         return resp.read()
 
 
-def markdown_from_zip(data: bytes, media_dir: Path | None) -> str:
+def export_zip(
+    block_id: str,
+    space_id: str,
+    cookies: dict[str, str],
+    recursive: bool,
+    timeout_s: int,
+) -> bytes:
+    output_key = enqueue_export(block_id, space_id, cookies["token_v2"], recursive)
+    log(f"export {output_key} enqueued for block {block_id}")
+    export_url = poll_export(output_key, space_id, cookies["token_v2"], timeout_s)
+    log(f"downloading {export_url}")
+    return download(export_url, cookies)
+
+
+HEADER_LEVELS = {"header": 1, "sub_header": 2, "sub_sub_header": 3}
+
+
+def toggle_headings(blocks: dict[str, Any], root: str) -> list[tuple[int, str]]:
+    """The level and ID of each toggle heading on the page, in document order."""
+    return [
+        (HEADER_LEVELS[block["type"]], block_id)
+        for block_id in block_order(blocks, root)
+        if (block := blocks[block_id]).get("type") in HEADER_LEVELS
+        and (block.get("format") or {}).get("toggleable")
+    ]
+
+
+def single_markdown(data: bytes) -> str:
+    zf = zipfile.ZipFile(io.BytesIO(data))
+    names = [n for n in zf.namelist() if n.lower().endswith(".md")]
+    if len(names) != 1:
+        die(f"expected one markdown file in export zip (entries: {zf.namelist()[:10]})")
+    return zf.read(names[0]).decode("utf-8")
+
+
+def wrap_toggle_headings(md: str, toggles: list[tuple[int, str]]) -> str:
+    """Notion's export renders a toggle heading as a plain heading followed by its
+    children, so the toggle is lost. Each toggle is given as its level and the export
+    of the toggle heading block alone, which is the heading as an H1 followed by
+    exactly the children's Markdown. That Markdown is found after the heading in
+    `md`, and the heading and children are wrapped in <details>, which notion-push
+    turns back into a toggle heading. Links may differ, since the block export puts
+    media in a directory named after the block. A toggle heading not at the start of
+    a line, such as one nested in a list item, is an error."""
+    pos = 0
+    for level, export in toggles:
+        title_line, _, children = export.partition("\n")
+        if not title_line.startswith("# "):
+            die(f"toggle heading export does not start with an H1: {title_line!r}")
+        title = title_line.removeprefix("# ")
+        children = children.strip("\n")
+        pattern = re.escape(f"{'#' * level} {title}")
+        if children:
+            pattern += "\n\n(?P<children>" + any_links(children) + ")"
+        match = re.compile(f"^{pattern}$", re.MULTILINE).search(md, pos)
+        if not match:
+            die(f"toggle heading not found in the page export: {title!r}")
+        body = f"{match['children']}\n\n" if children else ""
+        details = (
+            f"<details>\n<summary><h{level}>{title}</h{level}></summary>\n\n"
+            f"{body}</details>"
+        )
+        md = md[: match.start()] + details + md[match.end() :]
+        pos = match.start() + 1
+    return md
+
+
+def any_links(md: str) -> str:
+    """A regex matching `md` with any link targets."""
+    link = r"\]\([^)\s]+\)"
+    return link.join(map(re.escape, re.split(link, md)))
+
+
+def properties_to_frontmatter(md: str) -> str:
+    """Notion's export of a database row puts its properties, one per line, in the
+    paragraph after the title. Move them into the YAML frontmatter, where
+    notion-push ignores them."""
+    match = re.match(r"(# [^\n]*\n\n)((?:[^\n]+\n)+)\n?", md)
+    if not match:
+        die("database row export does not start with a title and properties")
+    lines = "".join(
+        f"  - {json.dumps(p, ensure_ascii=False)}\n" for p in match[2].splitlines()
+    )
+    return f"---\nnotion-properties:\n{lines}---\n\n{match[1]}{md[match.end() :]}"
+
+
+def markdown_from_zip(
+    data: bytes, media_dir: Path | None, toggles: list[tuple[int, str]] | None = None
+) -> str:
     zf = zipfile.ZipFile(io.BytesIO(data))
     names = sorted(n for n in zf.namelist() if n.lower().endswith(".md"))
     if not names:
         die(f"no markdown in export zip (entries: {zf.namelist()[:10]})")
-    docs = [fold_table_rows(inline_databases(zf, n)) for n in names]
+    if toggles and len(names) != 1:
+        die("toggle headings can only be restored in a single page")
+    docs = [
+        fold_table_rows(
+            inline_databases(
+                zf, n, wrap_toggle_headings(zf.read(n).decode(), toggles or [])
+            )
+        )
+        for n in names
+    ]
     if media_dir is not None:
         written: dict[Path, str] = {}
         docs = [
@@ -419,7 +538,7 @@ def safe_name(name: str) -> str:
     return re.sub(r"[^A-Za-z0-9._-]", "-", name)
 
 
-def inline_databases(zf: zipfile.ZipFile, md_name: str) -> str:
+def inline_databases(zf: zipfile.ZipFile, md_name: str, md: str) -> str:
     """Notion exports each database as a sibling CSV that the Markdown merely
     links to; splice the rows in at the link site so the export stands alone."""
 
@@ -432,7 +551,6 @@ def inline_databases(zf: zipfile.ZipFile, md_name: str) -> str:
         heading = f"### {title}\n\n" if title and title != "Untitled" else ""
         return heading + render_rows(rows)
 
-    md = zf.read(md_name).decode("utf-8")
     return re.sub(r"\[([^\]]*)\]\(([^)]+\.csv)\)", splice, md)
 
 
