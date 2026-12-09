@@ -108,7 +108,7 @@ def test_multi_block_table_cells_are_folded_into_one_row() -> None:
 
     rows = [
         line
-        for line in notion_fetch.markdown_from_zip(buf.getvalue()).splitlines()
+        for line in notion_fetch.markdown_from_zip(buf.getvalue(), None).splitlines()
         if line.startswith("|")
     ]
 
@@ -167,3 +167,59 @@ def test_poll_export_dies_when_task_output_reports_failure(
         notion_fetch.poll_export("key", "space", "token", 60)
 
     assert "boom" in capsys.readouterr().err
+
+
+def test_database_row_properties_move_into_frontmatter() -> None:
+    notion_fetch = cast(Any, load_module())
+    md = "# Title\n\nStatus: Not started\nCreated time : May 1, 2026 1:00 PM\n\nBody\n"
+    assert notion_fetch.properties_to_frontmatter(md) == (
+        "---\n"
+        "notion-properties:\n"
+        '  - "Status: Not started"\n'
+        '  - "Created time : May 1, 2026 1:00 PM"\n'
+        "---\n"
+        "\n"
+        "# Title\n"
+        "\n"
+        "Body\n"
+    )
+
+
+def test_toggle_headings_are_wrapped_in_details() -> None:
+    notion_fetch = cast(Any, load_module())
+    md = (
+        "# Page\n\n"
+        "## Plain\n\n"
+        "plain body\n\n"
+        "## Toggle\n\n"
+        "toggle body\n\n"
+        "### Inner\n\n"
+        "![](Page/image.png)\n\n"
+        "## Empty\n\n"
+        "after\n"
+    )
+    toggles = [
+        (2, "# Toggle\n\ntoggle body\n\n### Inner\n\n![](Toggle/image.png)"),
+        (3, "# Inner\n\n![](Inner/image.png)"),
+        (2, "# Empty"),
+    ]
+    assert notion_fetch.wrap_toggle_headings(md, toggles) == (
+        "# Page\n\n"
+        "## Plain\n\n"
+        "plain body\n\n"
+        "<details>\n<summary><h2>Toggle</h2></summary>\n\n"
+        "toggle body\n\n"
+        "<details>\n<summary><h3>Inner</h3></summary>\n\n"
+        "![](Page/image.png)\n\n"
+        "</details>\n\n"
+        "</details>\n\n"
+        "<details>\n<summary><h2>Empty</h2></summary>\n\n"
+        "</details>\n\n"
+        "after\n"
+    )
+
+
+def test_toggle_heading_not_found_is_an_error() -> None:
+    notion_fetch = cast(Any, load_module())
+    with pytest.raises(SystemExit):
+        notion_fetch.wrap_toggle_headings("# Page\n\n## Other\n", [(2, "# Toggle")])

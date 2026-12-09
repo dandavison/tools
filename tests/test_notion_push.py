@@ -72,3 +72,29 @@ def test_untitled_when_nothing_supplies_a_title() -> None:
 def test_file_stem_flattens_path_separators_and_newlines() -> None:
     notion_push = cast(Any, load_module())
     assert notion_push.file_stem("a/b\nc") == "a b c"
+
+
+def test_unwrap_paragraphs_keeps_the_indentation_of_nested_blocks() -> None:
+    notion_push = cast(Any, load_module())
+    md = (
+        "- item\n"
+        "    - nested item\n"
+        "      wrapped\n"
+        "\n"
+        "    indented paragraph\n"
+        "    wrapped\n"
+    )
+    assert notion_push.unwrap_paragraphs(md) == (
+        "- item\n"
+        "    - nested item wrapped\n"
+        "\n"
+        "    indented paragraph wrapped\n"
+    )
+
+
+def test_frontmatter_ignores_nested_lines() -> None:
+    notion_push = cast(Any, load_module())
+    md = '---\nnotion-url: u\nnotion-properties:\n  - "title: Not this"\n---\n\nbody\n'
+    fields, body = notion_push.split_frontmatter(md)
+    assert fields == {"notion-url": "u", "notion-properties": ""}
+    assert body == "body\n"
