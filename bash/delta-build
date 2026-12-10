@@ -3,20 +3,20 @@
 #
 # Usage: delta-build [DIR]
 #
-#   In a delta worktree:  build it with ~/src/delta-tui's delta-gitu crate. With DIR,
-#                         a gitu worktree, use DIR's instead. With DIR ".",
-#                         use whatever delta-gitu the worktree is configured
+#   In a delta worktree:  build it with ~/src/delta-tui's delta-tui crate. With DIR,
+#                         a delta-tui worktree, use DIR's instead. With DIR ".",
+#                         use whatever delta-tui the worktree is configured
 #                         with.
-#   In a gitu worktree:   build ~/src/delta with this worktree's delta-gitu
+#   In a delta-tui worktree:   build ~/src/delta with this worktree's delta-tui
 #                         crate. With DIR, a delta worktree, build DIR instead.
 #
-# With a gitu worktree, fails without building if cargo would use any other
-# delta-gitu: cargo ignores a patch whose version does not satisfy delta's
+# With a delta-tui worktree, fails without building if cargo would use any other
+# delta-tui: cargo ignores a patch whose version does not satisfy delta's
 # requirement, with only a warning. The patch rewrites delta's Cargo.lock, which
 # is put back as it was.
 #
 # Fails after building unless cargo's record of the files compiled into the
-# binary contains only delta's files and those of the delta-gitu it used, if
+# binary contains only delta's files and those of the delta-tui it used, if
 # that is a worktree, and the binary is newer than each of them.
 #
 # Prints what was built, with each version followed by * if the worktree has
@@ -36,10 +36,10 @@ worktree() {
     root=$(git -C "$1" rev-parse --show-toplevel 2>/dev/null) || die "$1 is not in a git repository"
     if grep -qx 'name = "git-delta"' "$root/Cargo.toml" 2>/dev/null; then
         echo "delta $root"
-    elif grep -qx 'name = "delta-gitu"' "$root/Cargo.toml" 2>/dev/null; then
+    elif grep -qx 'name = "delta-tui"' "$root/Cargo.toml" 2>/dev/null; then
         echo "gitu $root"
     else
-        die "$root is neither a delta nor a gitu worktree"
+        die "$root is neither a delta nor a delta-tui worktree"
     fi
 }
 
@@ -74,7 +74,7 @@ if [[ $kind == delta ]]; then
         configured=1
         gitu=
     fi
-    [[ -n $configured || $kind == gitu ]] || die "$1 is not a gitu worktree, or \".\""
+    [[ -n $configured || $kind == gitu ]] || die "$1 is not a delta-tui worktree, or \".\""
 else
     gitu=$here
     delta=~/src/delta
@@ -94,7 +94,7 @@ cd "$delta"
 build=(build --release --target-dir "$target")
 metadata=(metadata --format-version 1)
 if [[ -n $gitu ]]; then
-    config="patch.crates-io.delta-gitu.path=\"$gitu\""
+    config="patch.crates-io.delta-tui.path=\"$gitu\""
     build+=(--config "$config")
     metadata+=(--config "$config")
     lock=$(mktemp)
@@ -102,11 +102,11 @@ if [[ -n $gitu ]]; then
     trap 'cp "$lock" "$delta/Cargo.lock"; rm -f "$lock"' EXIT
     # cargo uses a patch whose version differs from the one locked only after
     # an update. If the update fails, the check below says why.
-    cargo update --quiet -p delta-gitu --config "$config" || true
+    cargo update --quiet -p delta-tui --config "$config" || true
 fi
 
-used=$(cargo "${metadata[@]}" | jq -r '.resolve.nodes[].id | select(test("#delta-gitu@"))')
-[[ -n $used && $used != *$'\n'* ]] || die "cargo would build delta with delta-gitu [$used]: expected exactly one"
+used=$(cargo "${metadata[@]}" | jq -r '.packages[] | select(.name == "delta-tui") | .id')
+[[ -n $used && $used != *$'\n'* ]] || die "cargo would build delta with delta-tui [$used]: expected exactly one"
 if [[ -n $configured ]]; then
     if [[ $used == path+file://* ]]; then
         gitu=${used#path+file://}
@@ -114,14 +114,14 @@ if [[ -n $configured ]]; then
     fi
 else
     [[ $used == "path+file://$gitu#"* ]] ||
-        die "cargo would build delta with delta-gitu $used, not $gitu. Check delta-gitu's version in $delta/Cargo.toml and any [patch] in cargo config."
+        die "cargo would build delta with delta-tui $used, not $gitu. Check delta-tui's version in $delta/Cargo.toml and any [patch] in cargo config."
 fi
 
 # --target-dir: a CARGO_TARGET_DIR in the environment would put the binary elsewhere.
 cargo "${build[@]}"
 
 # Crates that are not path dependencies are not listed, so every file listed
-# must be delta's or the delta-gitu worktree's.
+# must be delta's or the delta-tui worktree's.
 compiled=$(tr ' ' '\n' <"$binary.d" | grep -v -e '^$' -e ':$')
 while read -r file; do
     [[ $file == "$delta/"* || (-n $gitu && $file == "$gitu/"*) ]] ||
@@ -141,5 +141,5 @@ bin "$binary"
 if [[ -n $gitu ]]; then
     echo "$(tilde "$delta") [$delta_version] -> $(tilde "$gitu") [$(version "$gitu")]"
 else
-    echo "$(tilde "$delta") [$delta_version] -> gitu [${used##*@}]"
+    echo "$(tilde "$delta") [$delta_version] -> delta-tui [${used##*[#@]}]"
 fi
