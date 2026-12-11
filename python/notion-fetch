@@ -432,8 +432,12 @@ def wrap_toggle_headings(md: str, toggles: list[tuple[int, str]]) -> str:
     exactly the children's Markdown. That Markdown is found after the heading in
     `md`, and the heading and children are wrapped in <details>, which notion-push
     turns back into a toggle heading. Links may differ, since the block export puts
-    media in a directory named after the block. A toggle heading not at the start of
-    a line, such as one nested in a list item, is an error."""
+    media in a directory named after the block. The block export makes the heading
+    the page title, which loses its inline formatting, so headings are compared as
+    plain text, and the page export's heading, with its formatting, is kept. The page
+    export can also have trailing spaces on the children's last line, which are
+    dropped. A toggle heading not at the start of a line, such as one nested in a list
+    item, is an error."""
     pos = 0
     for level, export in toggles:
         title_line, _, children = export.partition("\n")
@@ -441,20 +445,45 @@ def wrap_toggle_headings(md: str, toggles: list[tuple[int, str]]) -> str:
             die(f"toggle heading export does not start with an H1: {title_line!r}")
         title = title_line.removeprefix("# ")
         children = children.strip("\n")
-        pattern = re.escape(f"{'#' * level} {title}")
-        if children:
-            pattern += "\n\n(?P<children>" + any_links(children) + ")"
-        match = re.compile(f"^{pattern}$", re.MULTILINE).search(md, pos)
-        if not match:
+        rest = re.compile(
+            "\n\n(?P<children>" + any_links(children) + ")[ \t]*$", re.MULTILINE
+        )
+        heading_line = re.compile(f"^{'#' * level} (?P<heading>[^\n]+)$", re.MULTILINE)
+        found: tuple[int, int, str, str] | None = None
+        for heading in heading_line.finditer(md, pos):
+            if plain_text(heading["heading"]) != plain_text(title):
+                continue
+            if not children:
+                found = (heading.start(), heading.end(), heading["heading"], "")
+                break
+            if body := rest.match(md, heading.end()):
+                found = (
+                    heading.start(),
+                    body.end(),
+                    heading["heading"],
+                    body["children"],
+                )
+                break
+        if found is None:
             die(f"toggle heading not found in the page export: {title!r}")
-        body = f"{match['children']}\n\n" if children else ""
+        start, end, heading_text, body_md = found
+        body = f"{body_md}\n\n" if children else ""
         details = (
-            f"<details>\n<summary><h{level}>{title}</h{level}></summary>\n\n"
+            f"<details>\n<summary><h{level}>{heading_text}</h{level}></summary>\n\n"
             f"{body}</details>"
         )
-        md = md[: match.start()] + details + md[match.end() :]
-        pos = match.start() + 1
+        md = md[:start] + details + md[end:]
+        pos = start + 1
     return md
+
+
+def plain_text(md: str) -> str:
+    """Inline Markdown without its formatting: link targets, emphasis, code and
+    strikethrough markers, backslash escapes, and non-breaking spaces."""
+    text = re.sub(r"\[([^\]]*)\]\([^)\s]*\)", r"\1", md)
+    text = re.sub(r"\\(?=[^\w\s])", "", text)
+    text = re.sub(r"\*\*|__|~~|[*_`]", "", text)
+    return " ".join(text.replace("\xa0", " ").split())
 
 
 def any_links(md: str) -> str:
