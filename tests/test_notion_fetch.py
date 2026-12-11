@@ -233,6 +233,20 @@ def test_toggle_heading_with_inline_formatting_is_wrapped_in_details() -> None:
     )
 
 
+def test_toggle_heading_whose_last_line_has_trailing_spaces_is_wrapped() -> None:
+    # The page export can keep trailing spaces on the toggle's last line, which the
+    # export of the toggle heading block alone doesn't have.
+    notion_fetch = cast(Any, load_module())
+    md = "# Page\n\n## Toggle\n\nbody \n        \n\n## Next\n"
+    toggles = [(2, "# Toggle\n\nbody")]
+    assert notion_fetch.wrap_toggle_headings(md, toggles) == (
+        "# Page\n\n"
+        "<details>\n<summary><h2>Toggle</h2></summary>\n\n"
+        "body\n\n"
+        "</details>\n        \n\n## Next\n"
+    )
+
+
 def test_toggle_heading_not_found_is_an_error() -> None:
     notion_fetch = cast(Any, load_module())
     with pytest.raises(SystemExit):
