@@ -219,6 +219,20 @@ def test_toggle_headings_are_wrapped_in_details() -> None:
     )
 
 
+def test_toggle_heading_with_inline_formatting_is_wrapped_in_details() -> None:
+    # The page export keeps a heading's formatting, but the export of the toggle
+    # heading block alone makes the heading the page title, which has none.
+    notion_fetch = cast(Any, load_module())
+    md = "# Page\n\n### **2. Create `stream`**\n\nbody\n"
+    toggles = [(3, "# 2. Create stream\n\nbody")]
+    assert notion_fetch.wrap_toggle_headings(md, toggles) == (
+        "# Page\n\n"
+        "<details>\n<summary><h3>**2. Create `stream`**</h3></summary>\n\n"
+        "body\n\n"
+        "</details>\n"
+    )
+
+
 def test_toggle_heading_not_found_is_an_error() -> None:
     notion_fetch = cast(Any, load_module())
     with pytest.raises(SystemExit):
