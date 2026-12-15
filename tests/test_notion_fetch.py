@@ -251,3 +251,176 @@ def test_toggle_heading_not_found_is_an_error() -> None:
     notion_fetch = cast(Any, load_module())
     with pytest.raises(SystemExit):
         notion_fetch.wrap_toggle_headings("# Page\n\n## Other\n", [(2, "# Toggle")])
+
+
+PAGE_MD = (
+    "# Page\n\n"
+    "## Plain\n\n"
+    "plain body\n\n"
+    "## Toggle\n\n"
+    "toggle body\n\n"
+    "### Inner\n\n"
+    "![](Page/image.png)\n\n"
+    "## Empty\n\n"
+    "after\n"
+)
+PAGE_WITH_TOGGLES_WRAPPED = (
+    "# Page\n\n"
+    "## Plain\n\n"
+    "plain body\n\n"
+    "<details>\n<summary><h2>Toggle</h2></summary>\n\n"
+    "toggle body\n\n"
+    "<details>\n<summary><h3>Inner</h3></summary>\n\n"
+    "![](Page/image.png)\n\n"
+    "</details>\n\n"
+    "</details>\n\n"
+    "<details>\n<summary><h2>Empty</h2></summary>\n\n"
+    "</details>\n\n"
+    "after\n"
+)
+
+
+def block(
+    bid: str, kind: str, title: str, parent: str, content: list[str], toggle: bool
+) -> dict[str, Any]:
+    value: dict[str, Any] = {
+        "id": bid,
+        "type": kind,
+        "parent_id": parent,
+        "parent_table": "block",
+        "space_id": "space",
+        "properties": {"title": [[title]]},
+        "content": content,
+    }
+    if toggle:
+        value["format"] = {"toggleable": True}
+    return value
+
+
+def page_blocks(after: dict[str, Any]) -> dict[str, Any]:
+    """The blocks of PAGE_MD: a plain heading, a toggle heading holding a paragraph and a
+    toggle heading holding an image, and an empty toggle heading, then `after`."""
+    root = "root"
+    return {
+        root: block(
+            root, "page", "Page", "space", ["h", "p", "t", "e", after["id"]], False
+        ),
+        "h": block("h", "sub_header", "Plain", root, [], False),
+        "p": block("p", "text", "plain body", root, [], False),
+        "t": block("t", "sub_header", "Toggle", root, ["tp", "i"], True),
+        "tp": block("tp", "text", "toggle body", "t", [], False),
+        "i": block("i", "sub_sub_header", "Inner", "t", ["img"], True),
+        "img": block("img", "image", "", "i", [], False),
+        "e": block("e", "sub_header", "Empty", root, [], True),
+        after["id"]: after,
+    }
+
+
+TOGGLE_EXPORTS = {
+    "t": "# Toggle\n\ntoggle body\n\n### Inner\n\n![](Toggle/image.png)",
+    "i": "# Inner\n\n![](Inner/image.png)",
+    "e": "# Empty",
+}
+
+
+def zip_of(md: str) -> bytes:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("Page.md", md)
+    return buf.getvalue()
+
+
+def fetch_page(
+    blocks: dict[str, Any],
+    page_md: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    exports: dict[str, str] = TOGGLE_EXPORTS,
+) -> tuple[str, list[str]]:
+    """Run notion-fetch on a page with these blocks, whose export is `page_md`, and
+    return its output and the IDs of the blocks it exported."""
+    notion_fetch = cast(Any, load_module())
+    exported: list[str] = []
+
+    def export_zip(
+        block_id: str, space_id: str, cookies: Any, recursive: bool, timeout: int
+    ) -> bytes:
+        exported.append(block_id)
+        return zip_of(page_md if block_id == "root" else exports[block_id])
+
+    notion_fetch.notion_cookies = lambda profile: {"token_v2": "token"}
+    notion_fetch.extract_block_id = lambda url: "root"
+    notion_fetch.block_space_id = lambda block_id, token: "space"
+    notion_fetch.load_page_records = lambda page_id, token: {"block": blocks}
+    notion_fetch.export_zip = export_zip
+    monkeypatch.setattr(sys, "argv", ["notion-fetch", "url", "--no-comments"])
+
+    assert notion_fetch.main() == 0
+    return capsys.readouterr().out, exported
+
+
+def test_toggle_headings_followed_by_a_heading_are_not_exported_on_their_own(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    after = block("a", "sub_header", "After", "root", [], False)
+    md = PAGE_MD.replace("after\n", "## After\n")
+    out, exported = fetch_page(page_blocks(after), md, monkeypatch, capsys)
+    assert out == PAGE_WITH_TOGGLES_WRAPPED.replace("after\n", "## After\n")
+    assert exported == ["root"]
+
+
+def test_toggle_heading_at_the_end_of_the_page_is_not_exported_on_its_own(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    after = block("a", "sub_header", "Last", "root", ["ap"], True)
+    blocks = page_blocks(after)
+    blocks["ap"] = block("ap", "text", "last body", "a", [], False)
+    md = PAGE_MD.replace("after\n", "## Last\n\nlast body  \n")
+    exports = TOGGLE_EXPORTS | {"a": "# Last\n\nlast body"}
+    out, exported = fetch_page(blocks, md, monkeypatch, capsys, exports)
+    assert out == PAGE_WITH_TOGGLES_WRAPPED.replace(
+        "after\n",
+        "<details>\n<summary><h2>Last</h2></summary>\n\nlast body\n\n</details>\n",
+    )
+    assert exported == ["root"]
+
+
+def test_toggle_heading_followed_by_a_paragraph_is_exported_on_its_own(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # The Markdown of a paragraph can't be found reliably from its block, so the end
+    # of the children of Empty, which is followed by one, is found from its export.
+    blocks = page_blocks(block("a", "text", "after", "root", [], False))
+    blocks["e"]["content"] = ["ep"]
+    blocks["ep"] = block("ep", "text", "empty body", "e", [], False)
+    md = PAGE_MD.replace("## Empty\n\n", "## Empty\n\nempty body\n\n")
+    exports = TOGGLE_EXPORTS | {"e": "# Empty\n\nempty body"}
+    out, exported = fetch_page(blocks, md, monkeypatch, capsys, exports)
+    assert out == PAGE_WITH_TOGGLES_WRAPPED.replace(
+        "<h2>Empty</h2></summary>\n\n", "<h2>Empty</h2></summary>\n\nempty body\n\n"
+    )
+    assert sorted(exported) == ["e", "root"]
+
+
+def test_toggle_heading_whose_children_have_the_next_heading_is_exported_on_its_own(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # Toggle's and Inner's children end before the "## Empty" heading of the Empty
+    # toggle heading, but Inner's children also have an "## Empty" heading, so the end
+    # of their children is found from their exports.
+    blocks = page_blocks(block("a", "sub_header", "After", "root", [], False))
+    blocks["i"]["content"] = ["img", "c"]
+    blocks["c"] = block("c", "sub_header", "Empty", "i", [], False)
+    md = PAGE_MD.replace("## Empty", "## Empty\n\n## Empty").replace(
+        "after\n", "## After\n"
+    )
+    exports = {
+        "t": "# Toggle\n\ntoggle body\n\n### Inner\n\n![](Toggle/image.png)\n\n## Empty",
+        "i": "# Inner\n\n![](Inner/image.png)\n\n## Empty",
+        "e": "# Empty",
+    }
+    out, exported = fetch_page(blocks, md, monkeypatch, capsys, exports)
+    assert out == PAGE_WITH_TOGGLES_WRAPPED.replace(
+        "![](Page/image.png)\n\n", "![](Page/image.png)\n\n## Empty\n\n"
+    ).replace("after\n", "## After\n")
+    assert sorted(exported) == ["i", "root", "t"]
