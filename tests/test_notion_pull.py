@@ -67,19 +67,7 @@ EXPORTED = (
 def test_image_with_d2_source_toggle_becomes_a_d2_block() -> None:
     notion_pull = cast(Any, load_module())
     md, links = notion_pull.d2_blocks_from_images(EXPORTED)
-    assert md == (
-        "before\n"
-        "\n"
-        "```d2\n"
-        'a -> b: "x\\ny"\n'
-        "\n"
-        "c: {\n"
-        "  d\n"
-        "}\n"
-        "```\n"
-        "\n"
-        "after\n"
-    )
+    assert md == ('before\n\n```d2\na -> b: "x\\ny"\n\nc: {\n  d\n}\n```\n\nafter\n')
     assert links == ["Notes%20(Redis)/diagram-1.png"]
 
 
@@ -97,8 +85,6 @@ def test_images_of_d2_blocks_are_removed_from_the_media_dir(tmp_path: Path) -> N
     (media / "photo.png").write_bytes(b"PNG")
     outside = tmp_path / "outside.png"
     outside.write_bytes(b"PNG")
-    notion_pull.remove_images(
-        tmp_path, media, ["notes/diagram%201.png", "outside.png"]
-    )
+    notion_pull.remove_images(tmp_path, media, ["notes/diagram%201.png", "outside.png"])
     assert sorted(p.name for p in media.iterdir()) == ["photo.png"]
     assert outside.exists()

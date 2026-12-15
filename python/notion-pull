@@ -17,6 +17,9 @@ Notion has it now. The page's images and files are written to a directory
 beside the file, named after it (`docs/plan/` for `docs/plan.md`), and linked
 from there, so `notion-push <file>` uploads them again.
 
+An image followed by a "d2 source" toggle, which is how `notion-push <file>`
+uploads a d2 block, becomes that d2 block again, and the image is not kept.
+
 With --comments, the page's Notion comments are imported into delta tui's
 workspace threads on the file (`delta tui threads import`), anchored by the text
 they quote. Re-importing updates the same threads rather than duplicating them.
@@ -29,6 +32,7 @@ import sys
 import tempfile
 from pathlib import Path
 from typing import NoReturn
+from urllib.parse import unquote
 
 
 def main() -> int:
@@ -64,11 +68,59 @@ def main() -> int:
             ["--comments-json", str(comments)] if args.comments else ["--no-comments"]
         )
         file.parent.mkdir(parents=True, exist_ok=True)
-        markdown = run(fetch, cwd=file.parent)
+        markdown, images = d2_blocks_from_images(run(fetch, cwd=file.parent))
+        remove_images(file.parent, file.parent / file.stem, images)
         file.write_text(with_notion_url(markdown, url))
         if args.comments:
             import_comments(file, comments)
     return 0
+
+
+# How notion-fetch exports an image that `notion-push <file>` rendered from a d2
+# block: the image, then the "d2 source" toggle as a list item holding the block,
+# indented, without its language.
+D2_IMAGE_AND_SOURCE = re.compile(
+    r"^!\[[^\]\n]*\]\((?P<link>[^\n]+)\)[ \t]*\n"
+    r"(?:[ \t]*\n)*"
+    r"- d2 source[ \t]*\n"
+    r"(?:[ \t]*\n)*"
+    r"    ```[^\n]*\n"
+    r"(?P<code>.*?)"
+    r"^    ```[ \t]*\n"
+    r"(?:[ \t]*\n)*",
+    re.MULTILINE | re.DOTALL,
+)
+
+
+def d2_blocks_from_images(markdown: str) -> tuple[str, list[str]]:
+    """Turn each image with a "d2 source" toggle under it back into the d2 block.
+    Return the Markdown and the links of the images removed."""
+    links: list[str] = []
+
+    def d2_block(m: re.Match[str]) -> str:
+        links.append(m.group("link"))
+        lines = []
+        for line in m.group("code").splitlines(keepends=True):
+            if line.startswith("    "):
+                lines.append(line[4:])
+            elif not line.strip():
+                lines.append("\n")
+            else:
+                die(f"unexpected indentation in a d2 source toggle: {line!r}")
+        return "```d2\n" + "".join(lines) + "```\n\n"
+
+    if not markdown.endswith("\n"):
+        markdown += "\n"
+    return D2_IMAGE_AND_SOURCE.sub(d2_block, markdown), links
+
+
+def remove_images(base: Path, media_dir: Path, links: list[str]) -> None:
+    """Delete the images that d2 blocks replaced, if they are in the media dir."""
+    media_dir = media_dir.resolve()
+    for link in links:
+        path = (base / unquote(link)).resolve()
+        if path.parent == media_dir and path.is_file():
+            path.unlink()
 
 
 def with_notion_url(markdown: str, url: str) -> str:

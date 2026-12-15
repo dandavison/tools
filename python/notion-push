@@ -32,8 +32,10 @@ marked blocks:
 - A line that is only `![alt](path)` or `[alt](path)`, where path is a local
   image or video file (relative to --base-dir), becomes an uploaded image or
   video block.
-- With --render-d2, a ```d2 fenced block becomes an uploaded PNG rendered by
-  d2-render.
+- With --render-d2, which is the default when pushing a file, a ```d2 fenced
+  block becomes an uploaded PNG rendered by d2-render, followed by a toggle
+  "d2 source" holding the block. notion-pull turns the two back into the d2
+  block. A d2 block inside a toggle is an error.
 
 Requires being logged into Notion in Chrome. The first run triggers a one-time
 macOS Keychain prompt for "Chrome Safe Storage"; click "Always Allow".
@@ -58,6 +60,8 @@ from typing import Any, NoReturn
 from pycookiecheat import chrome_cookies
 
 D2_RENDER = Path(__file__).resolve().with_name("d2-render")
+# notion-pull recognizes this toggle under an image as the image's d2 source.
+D2_SOURCE_TOGGLE = "d2 source"
 MEDIA_TYPES = {
     ".png": ("image", "image/png"),
     ".jpg": ("image", "image/jpeg"),
@@ -104,7 +108,10 @@ def main() -> int:
         help="directory that local media paths are relative to",
     )
     ap.add_argument(
-        "--render-d2", action="store_true", help="upload d2 blocks as rendered PNGs"
+        "--render-d2",
+        action="store_true",
+        help="upload each d2 block as a rendered PNG, with its source in a toggle "
+        "(the default with a file)",
     )
     ap.add_argument(
         "--comment-last",
@@ -142,6 +149,7 @@ def main() -> int:
             die(f"no `notion-url` in the frontmatter of {args.file}")
         if args.base_dir == ".":
             args.base_dir = str(args.file.parent)
+        args.render_d2 = True
     else:
         markdown = sys.stdin.read()
     if not markdown.strip():
@@ -216,6 +224,12 @@ class Markers:
         )
 
     def render_d2_block(self, m: re.Match[str]) -> str:
+        before = m.string[: m.start()]
+        if before.count(self.open) > before.count(self.close):
+            die(
+                "a d2 block is inside a toggle; notion-push renders d2 blocks and "
+                "puts their source in a toggle itself"
+            )
         png = self.rendered_dir / f"diagram-{len(self.media) + 1}.png"
         result = subprocess.run(
             [D2_RENDER, "--png"],
@@ -226,7 +240,11 @@ class Markers:
         if result.returncode != 0:
             die(f"d2-render failed: {result.stderr.decode(errors='replace')}")
         png.write_bytes(result.stdout)
-        return self.media_marker(png, m.group(0))
+        source = (
+            f"\n\n{self.open}\n\n{D2_SOURCE_TOGGLE}\n\n"
+            f"```d2\n{m.group(1)}```\n\n{self.close}\n\n"
+        )
+        return self.media_marker(png, m.group(0)) + source
 
     def media_marker(self, path: Path, original: str) -> str:
         if path.suffix.lower() not in MEDIA_TYPES or not path.is_file():

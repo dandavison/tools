@@ -85,10 +85,7 @@ def test_unwrap_paragraphs_keeps_the_indentation_of_nested_blocks() -> None:
         "    wrapped\n"
     )
     assert notion_push.unwrap_paragraphs(md) == (
-        "- item\n"
-        "    - nested item wrapped\n"
-        "\n"
-        "    indented paragraph wrapped\n"
+        "- item\n    - nested item wrapped\n\n    indented paragraph wrapped\n"
     )
 
 
@@ -129,9 +126,7 @@ def test_d2_block_becomes_its_image_then_a_toggle_holding_its_source(
     assert out.rstrip().endswith("after")
 
 
-def test_d2_block_inside_a_toggle_is_an_error(
-    monkeypatch: Any, tmp_path: Path
-) -> None:
+def test_d2_block_inside_a_toggle_is_an_error(monkeypatch: Any, tmp_path: Path) -> None:
     notion_push = cast(Any, load_module())
     fake_d2_render(monkeypatch, notion_push)
     markers = notion_push.Markers("NONCE")
