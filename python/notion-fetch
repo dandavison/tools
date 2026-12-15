@@ -32,11 +32,13 @@ the links point there. <dir> is relative to the current directory, so run
 notion-fetch in the directory the Markdown will be written to.
 
 Notion's export renders a toggle heading as a plain heading followed by its
-children. notion-fetch exports each toggle heading block on its own to find its
-children, and wraps the heading and children in <details>, which notion-push turns
-back into a toggle heading. This costs one more export per toggle heading. It is not
-done with --recursive, and plain toggles are left as Notion exports them, as list
-items.
+children. notion-fetch finds the end of its children in the page export, and wraps
+the heading and children in <details>, which notion-push turns back into a toggle
+heading. When the page's blocks don't show where the children end (they do when the
+toggle heading has no children, or is followed by a heading or the end of the page),
+it exports the toggle heading block on its own to find them, which costs one more
+export, and Notion runs exports slowly. It is not done with --recursive, and plain
+toggles are left as Notion exports them, as list items.
 
 A database row's properties are written as YAML frontmatter, under
 `notion-properties`, rather than as the paragraph after the title.
@@ -71,6 +73,7 @@ import urllib.request
 import zipfile
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, NoReturn
 
@@ -132,20 +135,44 @@ def main() -> int:
         return 0
 
     space_id = block_space_id(block_id, token)
-    blocks = load_page_records(block_id, token).get("block", {})
-    toggles = [] if args.recursive else toggle_headings(blocks, block_id)
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        toggle_exports = list(
-            pool.map(
-                lambda t: export_zip(t[1], space_id, cookies, False, args.timeout),
-                toggles,
+    records = load_page_records(block_id, token)
+    blocks = records.get("block", {})
+    users = records.get("notion_user", {})
+    headings = [] if args.recursive else toggle_headings(blocks, block_id)
+    if headings:
+        complete_blocks(blocks, block_id, token)
+    planned = [
+        toggle_from_blocks(blocks, block_id, level, tid, users)
+        for level, tid in headings
+    ]
+    to_export = [h for h, t in zip(headings, planned) if t is None]
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        page_zip = pool.submit(
+            export_zip, block_id, space_id, cookies, args.recursive, args.timeout
+        )
+        exports = dict(
+            zip(
+                (tid for _, tid in to_export),
+                pool.map(
+                    lambda h: export_zip(h[1], space_id, cookies, False, args.timeout),
+                    to_export,
+                ),
             )
         )
-    markdown = markdown_from_zip(
-        export_zip(block_id, space_id, cookies, args.recursive, args.timeout),
-        args.media_dir,
-        [(level, single_markdown(z)) for (level, _), z in zip(toggles, toggle_exports)],
-    )
+        markdown = markdown_from_zip(
+            page_zip.result(),
+            args.media_dir,
+            [
+                t
+                or exported_toggle(
+                    tid,
+                    level,
+                    single_markdown(exports[tid]),
+                    loaded_ancestors(blocks, block_id, tid),
+                )
+                for (level, tid), t in zip(headings, planned)
+            ],
+        )
     if (blocks.get(block_id) or {}).get("parent_table") == "collection":
         markdown = properties_to_frontmatter(markdown)
     sys.stdout.write(markdown)
@@ -405,6 +432,9 @@ def export_zip(
 
 
 HEADER_LEVELS = {"header": 1, "sub_header": 2, "sub_sub_header": 3}
+# A heading of any of these levels can mark the end of a toggle heading's children, but
+# only the first three levels can be toggle headings.
+ALL_HEADER_LEVELS = HEADER_LEVELS | {"header_4": 4}
 
 
 def toggle_headings(blocks: dict[str, Any], root: str) -> list[tuple[int, str]]:
@@ -417,6 +447,133 @@ def toggle_headings(blocks: dict[str, Any], root: str) -> list[tuple[int, str]]:
     ]
 
 
+@dataclass
+class Toggle:
+    """A toggle heading, and how to find its children in the page export: `children` is
+    their Markdown, from the export of the toggle heading block on its own, or "" if it
+    has none; otherwise they run up to the heading `until` (its level and plain text), or
+    to the end of the page if `until` is None. `ancestors` are the IDs of the blocks
+    that contain it."""
+
+    id: str
+    level: int
+    title: str
+    children: str | None
+    until: tuple[int, str] | None
+    ancestors: frozenset[str]
+
+
+def exported_toggle(
+    block_id: str, level: int, export: str, ancestors: frozenset[str]
+) -> Toggle:
+    """The toggle heading, from the export of its block on its own, which is the heading as
+    an H1 followed by exactly the children's Markdown."""
+    title_line, _, children = export.partition("\n")
+    if not title_line.startswith("# "):
+        die(f"toggle heading export does not start with an H1: {title_line!r}")
+    return Toggle(
+        block_id,
+        level,
+        title_line.removeprefix("# "),
+        children.strip("\n"),
+        None,
+        ancestors,
+    )
+
+
+def toggle_from_blocks(
+    blocks: dict[str, Any], root: str, level: int, block_id: str, users: dict[str, Any]
+) -> Toggle | None:
+    """The toggle heading, if the page's blocks show where its children end in the page
+    export: when it has no children, or when the block after them is the end of the page,
+    or a heading whose text no heading of the same level among them has. Otherwise None,
+    and the toggle heading must be exported on its own."""
+    block = blocks[block_id]
+    title = plain_title(block)
+    ancestors = toggle_ancestors(blocks, root, block_id)
+    if title is None or ancestors is None:
+        return None
+    if not block.get("content"):
+        return Toggle(block_id, level, title, "", None, ancestors)
+    descendants = page_blocks(blocks, block_id)[1:]
+    for d in descendants:
+        if d.get("type") not in ("page", "collection_view_page") and any(
+            c not in blocks for c in d.get("content") or []
+        ):
+            return None
+    following = following_block(blocks, root, block_id)
+    if following is None:
+        return Toggle(block_id, level, title, None, None, ancestors)
+    if (
+        following not in blocks
+        or blocks[following].get("type") not in ALL_HEADER_LEVELS
+    ):
+        return None
+    until = (
+        ALL_HEADER_LEVELS[blocks[following]["type"]],
+        plain_title(blocks[following]),
+    )
+    if until[1] is None or any(
+        (ALL_HEADER_LEVELS.get(d.get("type", "")), plain_title(d)) == until
+        for d in descendants
+    ):
+        return None
+    return Toggle(block_id, level, title, None, (until[0], until[1]), ancestors)
+
+
+TEXT_DECORATIONS = {"b", "i", "s", "c", "_", "a", "h"}
+
+
+def plain_title(block: dict[str, Any]) -> str | None:
+    """The block's title as plain text, or None if it has a mention, equation or other
+    inline object, whose text in the export can't be known from the block."""
+    parts: list[str] = []
+    for seg in (block.get("properties") or {}).get("title") or []:
+        decorations = seg[1] if len(seg) > 1 else []
+        if any(not d or d[0] not in TEXT_DECORATIONS for d in decorations):
+            return None
+        parts.append(seg[0])
+    return "".join(parts)
+
+
+def toggle_ancestors(
+    blocks: dict[str, Any], root: str, block_id: str
+) -> frozenset[str] | None:
+    """The IDs of the blocks between the block and the page, or None if one isn't loaded."""
+    out: set[str] = set()
+    bid = block_id
+    while bid != root:
+        parent = (blocks.get(bid) or {}).get("parent_id")
+        if parent not in blocks:
+            return None
+        out.add(parent)
+        bid = parent
+    return frozenset(out)
+
+
+def loaded_ancestors(
+    blocks: dict[str, Any], root: str, block_id: str
+) -> frozenset[str]:
+    ancestors = toggle_ancestors(blocks, root, block_id)
+    if ancestors is None:
+        die(f"cannot load the blocks that contain block {block_id}")
+    return ancestors
+
+
+def following_block(blocks: dict[str, Any], root: str, block_id: str) -> str | None:
+    """The ID of the block after the block and its children in document order, or None at
+    the end of the page."""
+    bid = block_id
+    while bid != root:
+        parent = blocks[bid]["parent_id"]
+        siblings = blocks[parent].get("content") or []
+        i = siblings.index(bid)
+        if i + 1 < len(siblings):
+            return siblings[i + 1]
+        bid = parent
+    return None
+
+
 def single_markdown(data: bytes) -> str:
     zf = zipfile.ZipFile(io.BytesIO(data))
     names = [n for n in zf.namelist() if n.lower().endswith(".md")]
@@ -425,56 +582,127 @@ def single_markdown(data: bytes) -> str:
     return zf.read(names[0]).decode("utf-8")
 
 
-def wrap_toggle_headings(md: str, toggles: list[tuple[int, str]]) -> str:
+def wrap_toggle_headings(md: str, toggles: list[Toggle]) -> str:
     """Notion's export renders a toggle heading as a plain heading followed by its
-    children, so the toggle is lost. Each toggle is given as its level and the export
-    of the toggle heading block alone, which is the heading as an H1 followed by
-    exactly the children's Markdown. That Markdown is found after the heading in
-    `md`, and the heading and children are wrapped in <details>, which notion-push
-    turns back into a toggle heading. Links may differ, since the block export puts
-    media in a directory named after the block. The block export makes the heading
-    the page title, which loses its inline formatting, so headings are compared as
-    plain text, and the page export's heading, with its formatting, is kept. The page
-    export can also have trailing spaces on the children's last line, which are
-    dropped. A toggle heading not at the start of a line, such as one nested in a list
-    item, is an error."""
-    pos = 0
-    for level, export in toggles:
-        title_line, _, children = export.partition("\n")
-        if not title_line.startswith("# "):
-            die(f"toggle heading export does not start with an H1: {title_line!r}")
-        title = title_line.removeprefix("# ")
-        children = children.strip("\n")
-        rest = re.compile(
-            "\n\n(?P<children>" + any_links(children) + ")[ \t]*$", re.MULTILINE
+    children, so the toggle is lost. Each toggle heading's children are found after the
+    heading in `md`, and the heading and children are wrapped in <details>, which
+    notion-push turns back into a toggle heading. A toggle heading is looked for after
+    the toggle headings before it that don't contain it. Children from an export may
+    have different links, since the block export puts media in a directory named after
+    the block; the page export's are kept. The block export makes the heading the page
+    title, which loses its inline formatting, so headings are compared as plain text,
+    and the page export's heading, with its formatting, is kept. The page export can
+    also have trailing spaces on the children's last line, which are dropped. A toggle
+    heading not at the start of a line, such as one nested in a list item, is an
+    error."""
+    # Each toggle heading's span in `md`: its start, the end of its heading line, the
+    # start and end of its children's Markdown, and the end of their trailing spaces.
+    spans: list[tuple[Toggle, int, int, int, int, int, str]] = []
+    for toggle in toggles:
+        pos = max(
+            [0]
+            + [
+                heading_end if t.id in toggle.ancestors else end
+                for t, _, heading_end, _, _, end, _ in spans
+            ]
         )
-        heading_line = re.compile(f"^{'#' * level} (?P<heading>[^\n]+)$", re.MULTILINE)
-        found: tuple[int, int, str, str] | None = None
-        for heading in heading_line.finditer(md, pos):
-            if plain_text(heading["heading"]) != plain_text(title):
-                continue
-            if not children:
-                found = (heading.start(), heading.end(), heading["heading"], "")
-                break
-            if body := rest.match(md, heading.end()):
-                found = (
-                    heading.start(),
-                    body.end(),
-                    heading["heading"],
-                    body["children"],
-                )
-                break
+        found = find_toggle(md, toggle, pos)
         if found is None:
-            die(f"toggle heading not found in the page export: {title!r}")
-        start, end, heading_text, body_md = found
-        body = f"{body_md}\n\n" if children else ""
-        details = (
-            f"<details>\n<summary><h{level}>{heading_text}</h{level}></summary>\n\n"
-            f"{body}</details>"
-        )
-        md = md[:start] + details + md[end:]
-        pos = start + 1
+            die(f"toggle heading not found in the page export: {toggle.title!r}")
+        spans.append((toggle, *found))
+    # Replace from the end, so that the earlier spans stay where they are. A toggle
+    # heading that ends where the one containing it ends is closed first.
+    edits: list[tuple[int, int, int, str]] = []
+    for i, (
+        toggle,
+        start,
+        heading_end,
+        body_start,
+        body_end,
+        end,
+        heading,
+    ) in enumerate(spans):
+        level = toggle.level
+        summary = f"<details>\n<summary><h{level}>{heading}</h{level}></summary>\n\n"
+        if body_start == body_end:
+            edits.append((start, i, heading_end, summary + "</details>"))
+        else:
+            edits.append((start, i, body_start, summary))
+            edits.append((body_end, -i, end, "\n\n</details>"))
+    for start, _, stop, text in sorted(edits, reverse=True):
+        md = md[:start] + text + md[stop:]
     return md
+
+
+def find_toggle(
+    md: str, toggle: Toggle, pos: int
+) -> tuple[int, int, int, int, int, str] | None:
+    """The toggle heading's span in `md`, looking from `pos`, and its heading's text."""
+    heading_line = re.compile(
+        f"^{'#' * toggle.level} (?P<heading>[^\n]+)$", re.MULTILINE
+    )
+    for heading in heading_line.finditer(md, pos):
+        if plain_text(heading["heading"]) != plain_text(toggle.title):
+            continue
+        start, heading_end = heading.start(), heading.end()
+        if toggle.children == "":
+            return (
+                start,
+                heading_end,
+                heading_end,
+                heading_end,
+                heading_end,
+                heading["heading"],
+            )
+        if toggle.children is not None:
+            rest = re.compile(
+                "\n\n(?P<children>" + any_links(toggle.children) + ")[ \t]*$",
+                re.MULTILINE,
+            )
+            body = rest.match(md, heading_end)
+            if body is None:
+                continue
+            return (
+                start,
+                heading_end,
+                body.start("children"),
+                body.end("children"),
+                body.end(),
+                heading["heading"],
+            )
+        stop = len(md)
+        if toggle.until is not None:
+            level, title = toggle.until
+            next_line = re.compile(f"^{'#' * level} (?P<heading>[^\n]+)$", re.MULTILINE)
+            stop = next(
+                (
+                    m.start()
+                    for m in next_line.finditer(md, heading_end)
+                    if plain_text(m["heading"]) == plain_text(title)
+                ),
+                -1,
+            )
+            if stop == -1:
+                die(
+                    f"heading after toggle heading {toggle.title!r} not found: {title!r}"
+                )
+        region = md[heading_end:stop]
+        if not region.strip():
+            return (
+                start,
+                heading_end,
+                heading_end,
+                heading_end,
+                heading_end,
+                heading["heading"],
+            )
+        if not region.startswith("\n\n"):
+            die(f"toggle heading {toggle.title!r} is not followed by a blank line")
+        body_start = heading_end + 2
+        body_end = heading_end + len(region.rstrip())
+        end = body_end + len(md[body_end:stop]) - len(md[body_end:stop].lstrip(" \t"))
+        return start, heading_end, body_start, body_end, end, heading["heading"]
+    return None
 
 
 def plain_text(md: str) -> str:
@@ -506,7 +734,7 @@ def properties_to_frontmatter(md: str) -> str:
 
 
 def markdown_from_zip(
-    data: bytes, media_dir: Path | None, toggles: list[tuple[int, str]] | None = None
+    data: bytes, media_dir: Path | None, toggles: list[Toggle] | None = None
 ) -> str:
     zf = zipfile.ZipFile(io.BytesIO(data))
     names = sorted(n for n in zf.namelist() if n.lower().endswith(".md"))

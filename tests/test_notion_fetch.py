@@ -198,10 +198,18 @@ def test_toggle_headings_are_wrapped_in_details() -> None:
         "## Empty\n\n"
         "after\n"
     )
+    none: frozenset[str] = frozenset()
     toggles = [
-        (2, "# Toggle\n\ntoggle body\n\n### Inner\n\n![](Toggle/image.png)"),
-        (3, "# Inner\n\n![](Inner/image.png)"),
-        (2, "# Empty"),
+        notion_fetch.exported_toggle(
+            "t",
+            2,
+            "# Toggle\n\ntoggle body\n\n### Inner\n\n![](Toggle/image.png)",
+            none,
+        ),
+        notion_fetch.exported_toggle(
+            "i", 3, "# Inner\n\n![](Inner/image.png)", frozenset({"t"})
+        ),
+        notion_fetch.exported_toggle("e", 2, "# Empty", none),
     ]
     assert notion_fetch.wrap_toggle_headings(md, toggles) == (
         "# Page\n\n"
@@ -224,7 +232,9 @@ def test_toggle_heading_with_inline_formatting_is_wrapped_in_details() -> None:
     # heading block alone makes the heading the page title, which has none.
     notion_fetch = cast(Any, load_module())
     md = "# Page\n\n### **2. Create `stream`**\n\nbody\n"
-    toggles = [(3, "# 2. Create stream\n\nbody")]
+    toggles = [
+        notion_fetch.exported_toggle("t", 3, "# 2. Create stream\n\nbody", frozenset())
+    ]
     assert notion_fetch.wrap_toggle_headings(md, toggles) == (
         "# Page\n\n"
         "<details>\n<summary><h3>**2. Create `stream`**</h3></summary>\n\n"
@@ -238,7 +248,7 @@ def test_toggle_heading_whose_last_line_has_trailing_spaces_is_wrapped() -> None
     # export of the toggle heading block alone doesn't have.
     notion_fetch = cast(Any, load_module())
     md = "# Page\n\n## Toggle\n\nbody \n        \n\n## Next\n"
-    toggles = [(2, "# Toggle\n\nbody")]
+    toggles = [notion_fetch.exported_toggle("t", 2, "# Toggle\n\nbody", frozenset())]
     assert notion_fetch.wrap_toggle_headings(md, toggles) == (
         "# Page\n\n"
         "<details>\n<summary><h2>Toggle</h2></summary>\n\n"
@@ -250,7 +260,10 @@ def test_toggle_heading_whose_last_line_has_trailing_spaces_is_wrapped() -> None
 def test_toggle_heading_not_found_is_an_error() -> None:
     notion_fetch = cast(Any, load_module())
     with pytest.raises(SystemExit):
-        notion_fetch.wrap_toggle_headings("# Page\n\n## Other\n", [(2, "# Toggle")])
+        notion_fetch.wrap_toggle_headings(
+            "# Page\n\n## Other\n",
+            [notion_fetch.exported_toggle("t", 2, "# Toggle", frozenset())],
+        )
 
 
 PAGE_MD = (
@@ -366,6 +379,23 @@ def test_toggle_headings_followed_by_a_heading_are_not_exported_on_their_own(
     md = PAGE_MD.replace("after\n", "## After\n")
     out, exported = fetch_page(page_blocks(after), md, monkeypatch, capsys)
     assert out == PAGE_WITH_TOGGLES_WRAPPED.replace("after\n", "## After\n")
+    assert exported == ["root"]
+
+
+def test_toggle_headings_followed_by_a_level_4_heading_are_not_exported_on_their_own(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    after = block("a", "header_4", "After", "root", [], False)
+    blocks = page_blocks(after)
+    blocks["e"]["content"] = ["ep"]
+    blocks["ep"] = block("ep", "text", "empty body", "e", [], False)
+    md = PAGE_MD.replace("## Empty\n\n", "## Empty\n\nempty body\n\n").replace(
+        "after\n", "#### After\n"
+    )
+    out, exported = fetch_page(blocks, md, monkeypatch, capsys)
+    assert out == PAGE_WITH_TOGGLES_WRAPPED.replace(
+        "<h2>Empty</h2></summary>\n\n", "<h2>Empty</h2></summary>\n\nempty body\n\n"
+    ).replace("after\n", "#### After\n")
     assert exported == ["root"]
 
 
