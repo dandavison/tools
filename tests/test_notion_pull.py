@@ -40,3 +40,65 @@ def test_url_is_merged_into_existing_frontmatter() -> None:
     assert notion_pull.with_notion_url(md, "u") == (
         '---\nnotion-url: u\nnotion-properties:\n  - "Status: Done"\n---\n\n# T\n'
     )
+
+
+# How notion-fetch exports an image that notion-push uploaded, followed by the
+# "d2 source" toggle that notion-push put under it.
+EXPORTED = (
+    "before\n"
+    "\n"
+    "![](Notes%20(Redis)/diagram-1.png)\n"
+    "\n"
+    "- d2 source\n"
+    "    \n"
+    "    ```\n"
+    '    a -> b: "x\\ny"\n'
+    "\n"
+    "    c: {\n"
+    "      d\n"
+    "    }\n"
+    "    ```\n"
+    "    \n"
+    "\n"
+    "after\n"
+)
+
+
+def test_image_with_d2_source_toggle_becomes_a_d2_block() -> None:
+    notion_pull = cast(Any, load_module())
+    md, links = notion_pull.d2_blocks_from_images(EXPORTED)
+    assert md == (
+        "before\n"
+        "\n"
+        "```d2\n"
+        'a -> b: "x\\ny"\n'
+        "\n"
+        "c: {\n"
+        "  d\n"
+        "}\n"
+        "```\n"
+        "\n"
+        "after\n"
+    )
+    assert links == ["Notes%20(Redis)/diagram-1.png"]
+
+
+def test_image_without_d2_source_toggle_is_kept() -> None:
+    notion_pull = cast(Any, load_module())
+    md = "![](notes/photo.png)\n\n- a list item\n"
+    assert notion_pull.d2_blocks_from_images(md) == (md, [])
+
+
+def test_images_of_d2_blocks_are_removed_from_the_media_dir(tmp_path: Path) -> None:
+    notion_pull = cast(Any, load_module())
+    media = tmp_path / "notes"
+    media.mkdir()
+    (media / "diagram 1.png").write_bytes(b"PNG")
+    (media / "photo.png").write_bytes(b"PNG")
+    outside = tmp_path / "outside.png"
+    outside.write_bytes(b"PNG")
+    notion_pull.remove_images(
+        tmp_path, media, ["notes/diagram%201.png", "outside.png"]
+    )
+    assert sorted(p.name for p in media.iterdir()) == ["photo.png"]
+    assert outside.exists()

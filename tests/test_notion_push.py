@@ -98,3 +98,46 @@ def test_frontmatter_ignores_nested_lines() -> None:
     fields, body = notion_push.split_frontmatter(md)
     assert fields == {"notion-url": "u", "notion-properties": ""}
     assert body == "body\n"
+
+
+def fake_d2_render(monkeypatch: Any, notion_push: Any) -> None:
+    def run(cmd: list[Any], **kwargs: Any) -> Any:
+        assert Path(cmd[0]).name == "d2-render"
+        return notion_push.subprocess.CompletedProcess(cmd, 0, b"PNG", b"")
+
+    monkeypatch.setattr(notion_push.subprocess, "run", run)
+
+
+def test_d2_block_becomes_its_image_then_a_toggle_holding_its_source(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    notion_push = cast(Any, load_module())
+    fake_d2_render(monkeypatch, notion_push)
+    markers = notion_push.Markers("NONCE")
+    md = "before\n\n```d2\na -> b\n```\n\nafter\n"
+    out = markers.mark_media(markers.mark_details(md), tmp_path, True)
+    assert [p.read_bytes() for p in markers.media] == [b"PNG"]
+    positions = [
+        out.index(f"{markers.media_prefix}0"),
+        out.index(markers.open),
+        out.index("d2 source"),
+        out.index("```d2\na -> b\n```"),
+        out.index(markers.close),
+    ]
+    assert positions == sorted(positions)
+    assert out.startswith("before\n")
+    assert out.rstrip().endswith("after")
+
+
+def test_d2_block_inside_a_toggle_is_an_error(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    notion_push = cast(Any, load_module())
+    fake_d2_render(monkeypatch, notion_push)
+    markers = notion_push.Markers("NONCE")
+    md = "<details><summary>s</summary>\n\n```d2\na -> b\n```\n\n</details>\n"
+    try:
+        markers.mark_media(markers.mark_details(md), tmp_path, True)
+    except SystemExit:
+        return
+    raise AssertionError("expected an error")
