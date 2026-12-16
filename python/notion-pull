@@ -13,7 +13,10 @@ Usage:
 
 The page's URL is kept in the file's frontmatter as `notion-url`, so after the
 first pull the URL can be omitted. The file is overwritten with the page as
-Notion has it now. The page's images and files are written to a directory
+Notion has it now, but only if git has the file committed, or the file is as
+the last pull wrote it: `notion-pulled` in the frontmatter is a hash of what was
+written. `notion-updated` is when the page was last edited, which notion-push
+checks so as not to overwrite edits made on Notion since. The page's images and files are written to a directory
 beside the file, named after it (`docs/plan/` for `docs/plan.md`), and linked
 from there, so `notion-push <file>` uploads them again.
 
@@ -26,6 +29,8 @@ they quote. Re-importing updates the same threads rather than duplicating them.
 """
 
 import argparse
+import hashlib
+import json
 import re
 import subprocess
 import sys
@@ -59,9 +64,13 @@ def main() -> int:
     if not url:
         die(f"no URL given and no `notion-url` in the frontmatter of {given_file}")
 
-    fetch = ["notion-fetch", url, "--media-dir", file.stem]
-    if args.profile:
-        fetch += ["--profile", args.profile]
+    check_overwritable(file)
+    profile = ["--profile", args.profile] if args.profile else []
+    # Read before the export, so that an edit made during it counts as newer.
+    updated = json.loads(
+        run(["notion-fetch", url, "--metadata", *profile], cwd=Path.cwd())
+    )["updated"]
+    fetch = ["notion-fetch", url, "--media-dir", file.stem, *profile]
     with tempfile.TemporaryDirectory(prefix="notion-pull-") as tmp:
         comments = Path(tmp) / "comments.json"
         fetch += (
@@ -69,8 +78,9 @@ def main() -> int:
         )
         file.parent.mkdir(parents=True, exist_ok=True)
         markdown, images = d2_blocks_from_images(run(fetch, cwd=file.parent))
+        check_pushable(markdown)
         remove_images(file.parent, file.parent / file.stem, images)
-        file.write_text(with_notion_url(markdown, url))
+        file.write_text(with_pull_record(with_notion_url(markdown, url), updated))
         if args.comments:
             import_comments(file, comments)
     return 0
@@ -114,6 +124,16 @@ def d2_blocks_from_images(markdown: str) -> tuple[str, list[str]]:
     return D2_IMAGE_AND_SOURCE.sub(d2_block, markdown), links
 
 
+def check_pushable(markdown: str) -> None:
+    """notion-push refuses a d2 block inside a toggle, so refuse to write one."""
+    for m in re.finditer(r"^```d2[ \t]*$", markdown, re.MULTILINE):
+        before = markdown[: m.start()]
+        if before.count("<details>") > before.count("</details>"):
+            die(
+                "the page has a d2 block inside a toggle, which notion-push cannot push"
+            )
+
+
 def remove_images(base: Path, media_dir: Path, links: list[str]) -> None:
     """Delete the images that d2 blocks replaced, if they are in the media dir."""
     media_dir = media_dir.resolve()
@@ -128,6 +148,50 @@ def with_notion_url(markdown: str, url: str) -> str:
     if markdown.startswith("---\n"):
         return f"---\nnotion-url: {url}\n{markdown[4:]}"
     return f"---\nnotion-url: {url}\n---\n\n{markdown}"
+
+
+PULL_RECORD = re.compile(r"^notion-(?:updated|pulled):.*\n", re.MULTILINE)
+
+
+def pulled_hash(text: str) -> str:
+    """A hash of the text without its pull record."""
+    return hashlib.sha256(PULL_RECORD.sub("", text).encode()).hexdigest()[:16]
+
+
+def with_pull_record(text: str, updated: str) -> str:
+    """Record, after `notion-url`, when the page was last edited and a hash of the
+    text, replacing any earlier record. notion-push has a copy of this."""
+    text = PULL_RECORD.sub("", text)
+    record = f"notion-updated: {updated}\nnotion-pulled: {pulled_hash(text)}\n"
+    return re.sub(
+        r"^(notion-url:.*\n)", rf"\1{record}", text, count=1, flags=re.MULTILINE
+    )
+
+
+def check_overwritable(file: Path) -> None:
+    if not file.exists():
+        return
+    text = file.read_text()
+    match = re.search(r"^notion-pulled:\s*(\S+)", text, re.MULTILINE)
+    if match and match.group(1) == pulled_hash(text):
+        return
+    in_git = ["git", "-C", str(file.parent)]
+    tracked = subprocess.run(
+        [*in_git, "ls-files", "--error-unmatch", file.name],
+        capture_output=True,
+        check=False,
+    )
+    unmodified = subprocess.run(
+        [*in_git, "diff", "--quiet", "HEAD", "--", file.name],
+        capture_output=True,
+        check=False,
+    )
+    if tracked.returncode == 0 and unmodified.returncode == 0:
+        return
+    die(
+        f"{file} has edits since it was last pulled that git has not committed; "
+        "commit them, or delete the file to discard them"
+    )
 
 
 def notion_url_of(file: Path) -> str | None:

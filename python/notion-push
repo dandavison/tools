@@ -18,7 +18,9 @@ Usage:
 
 Given a file, notion-push reads the Markdown from it, takes media paths relative
 to its directory, and replaces the content of the page in its frontmatter's
-`notion-url` (as notion-pull writes it).
+`notion-url` (as notion-pull writes it). It refuses if the page has been edited,
+or commented on, since the time notion-pull recorded as `notion-updated`, and
+after pushing records the page's new time, as if the file had been pulled.
 
 Prints the new page's URL. The title comes from --title, else the YAML
 frontmatter `title`, else the first H1; frontmatter is dropped, as is a leading
@@ -60,6 +62,7 @@ from typing import Any, NoReturn
 from pycookiecheat import chrome_cookies
 
 D2_RENDER = Path(__file__).resolve().with_name("d2-render")
+NOTION_FETCH = Path(__file__).resolve().with_name("notion-fetch")
 # notion-pull recognizes this toggle under an image as the image's d2 source.
 D2_SOURCE_TOGGLE = "d2 source"
 MEDIA_TYPES = {
@@ -154,6 +157,8 @@ def main() -> int:
         markdown = sys.stdin.read()
     if not markdown.strip():
         die("no markdown to push")
+    if args.file:
+        check_unchanged_since_pull(markdown, last_edited(args.page, args.profile))
     title, body = title_and_body(markdown, args.title)
     markers = Markers(f"NOTIONPUSH{uuid.uuid4().hex[:8]}")
     body = markers.mark_details(body)
@@ -177,8 +182,49 @@ def main() -> int:
         comment_on_last_block(
             page_id, space_id, args.comment_last, cookies["notion_user_id"], token
         )
+    if args.file:
+        updated = last_edited(args.page, args.profile)
+        args.file.write_text(with_pull_record(markdown, updated))
     print(page_url(page_id))
     return 0
+
+
+def last_edited(url: str, profile: str | None) -> str:
+    cmd = [str(NOTION_FETCH), url, "--metadata"]
+    if profile:
+        cmd += ["--profile", profile]
+    result = subprocess.run(cmd, stdout=subprocess.PIPE, text=True, check=False)
+    if result.returncode != 0:
+        die("notion-fetch --metadata failed")
+    return json.loads(result.stdout)["updated"]
+
+
+def check_unchanged_since_pull(markdown: str, updated: str) -> None:
+    pulled = split_frontmatter(markdown)[0].get("notion-updated")
+    if not pulled:
+        die("no `notion-updated` in the frontmatter: pull the page with notion-pull")
+    if pulled != updated:
+        die(
+            f"the page was edited or commented on in Notion at {updated}, after the "
+            f"pull at {pulled}; commit your edits, pull with notion-pull, and "
+            "merge them"
+        )
+
+
+# A copy of notion-pull's, so that a pushed file is as notion-pull would write it.
+PULL_RECORD = re.compile(r"^notion-(?:updated|pulled):.*\n", re.MULTILINE)
+
+
+def pulled_hash(text: str) -> str:
+    return hashlib.sha256(PULL_RECORD.sub("", text).encode()).hexdigest()[:16]
+
+
+def with_pull_record(text: str, updated: str) -> str:
+    text = PULL_RECORD.sub("", text)
+    record = f"notion-updated: {updated}\nnotion-pulled: {pulled_hash(text)}\n"
+    return re.sub(
+        r"^(notion-url:.*\n)", rf"\1{record}", text, count=1, flags=re.MULTILINE
+    )
 
 
 class Markers:
