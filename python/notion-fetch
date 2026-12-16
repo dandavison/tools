@@ -431,6 +431,10 @@ def export_zip(
     return download(export_url, cookies)
 
 
+# A Markdown link target. Notion names media directories after the page title,
+# which may contain parentheses, so these are allowed when balanced, unnested.
+LINK_TARGET = r"(?:[^()\s]|\([^()\s]*\))+"
+
 HEADER_LEVELS = {"header": 1, "sub_header": 2, "sub_sub_header": 3}
 # A heading of any of these levels can mark the end of a toggle heading's children, but
 # only the first three levels can be toggle headings.
@@ -708,7 +712,7 @@ def find_toggle(
 def plain_text(md: str) -> str:
     """Inline Markdown without its formatting: link targets, emphasis, code and
     strikethrough markers, backslash escapes, and non-breaking spaces."""
-    text = re.sub(r"\[([^\]]*)\]\([^)\s]*\)", r"\1", md)
+    text = re.sub(rf"\[([^\]]*)\]\(({LINK_TARGET})?\)", r"\1", md)
     text = re.sub(r"\\(?=[^\w\s])", "", text)
     text = re.sub(r"\*\*|__|~~|[*_`]", "", text)
     return " ".join(text.replace("\xa0", " ").split())
@@ -716,7 +720,7 @@ def plain_text(md: str) -> str:
 
 def any_links(md: str) -> str:
     """A regex matching `md` with any link targets."""
-    link = r"\]\([^)\s]+\)"
+    link = rf"\]\({LINK_TARGET}\)"
     return link.join(map(re.escape, re.split(link, md)))
 
 
@@ -788,7 +792,7 @@ def extract_media(
         target.write_bytes(zf.read(entry))
         return f"{match.group(1)}{target.as_posix()}{match.group(3)}"
 
-    return re.sub(r"(!?\[[^\]]*\]\()([^)\s]+)(\))", relink, md)
+    return re.sub(rf"(!?\[[^\]]*\]\()({LINK_TARGET})(\))", relink, md)
 
 
 def safe_name(name: str) -> str:
