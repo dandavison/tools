@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import importlib.util
+import subprocess
 import sys
 from importlib.machinery import SourceFileLoader
 from pathlib import Path
@@ -110,3 +111,71 @@ def test_a_d2_block_outside_a_toggle_is_allowed() -> None:
         "```d2\na -> b\n```\n"
     )
     notion_pull.check_pushable(md)
+
+
+PULLED = "---\nnotion-url: u\n---\n\n# T\n\nbody\n"
+
+
+def git(cwd: Path, *args: str) -> None:
+    subprocess.run(["git", "-C", str(cwd), *args], check=True, capture_output=True)
+
+
+def test_a_pull_records_when_the_page_was_last_edited() -> None:
+    notion_pull = cast(Any, load_module())
+    text = notion_pull.with_pull_record(PULLED, "2026-12-16T10:00:00Z")
+    assert text.startswith(
+        "---\nnotion-url: u\nnotion-updated: 2026-12-16T10:00:00Z\nnotion-pulled: "
+    )
+
+
+def test_a_new_file_can_be_written(tmp_path: Path) -> None:
+    notion_pull = cast(Any, load_module())
+    notion_pull.check_overwritable(tmp_path / "page.md")
+
+
+def test_a_file_as_pulled_can_be_overwritten(tmp_path: Path) -> None:
+    notion_pull = cast(Any, load_module())
+    file = tmp_path / "page.md"
+    file.write_text(notion_pull.with_pull_record(PULLED, "2026-12-16T10:00:00Z"))
+    notion_pull.check_overwritable(file)
+
+
+def test_a_file_edited_since_its_pull_is_refused_outside_git(tmp_path: Path) -> None:
+    notion_pull = cast(Any, load_module())
+    file = tmp_path / "page.md"
+    text = notion_pull.with_pull_record(PULLED, "2026-12-16T10:00:00Z")
+    file.write_text(text + "edit\n")
+    with pytest.raises(SystemExit):
+        notion_pull.check_overwritable(file)
+
+
+def test_a_file_never_pulled_is_refused_outside_git(tmp_path: Path) -> None:
+    notion_pull = cast(Any, load_module())
+    file = tmp_path / "page.md"
+    file.write_text(PULLED)
+    with pytest.raises(SystemExit):
+        notion_pull.check_overwritable(file)
+
+
+def test_an_edited_file_that_git_has_committed_can_be_overwritten(
+    tmp_path: Path,
+) -> None:
+    notion_pull = cast(Any, load_module())
+    file = tmp_path / "page.md"
+    file.write_text(PULLED + "edit\n")
+    git(tmp_path, "init", "-q")
+    git(tmp_path, "add", "page.md")
+    git(tmp_path, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "m")
+    notion_pull.check_overwritable(file)
+
+
+def test_an_edit_that_git_has_not_committed_is_refused(tmp_path: Path) -> None:
+    notion_pull = cast(Any, load_module())
+    file = tmp_path / "page.md"
+    file.write_text(PULLED)
+    git(tmp_path, "init", "-q")
+    git(tmp_path, "add", "page.md")
+    git(tmp_path, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "m")
+    file.write_text(PULLED + "edit\n")
+    with pytest.raises(SystemExit):
+        notion_pull.check_overwritable(file)
