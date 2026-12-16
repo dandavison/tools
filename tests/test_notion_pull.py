@@ -14,6 +14,8 @@ from pathlib import Path
 from types import ModuleType
 from typing import Any, cast
 
+import pytest
+
 SCRIPT_PATH = Path(__file__).parent.parent / "python" / "notion-pull"
 
 
@@ -88,3 +90,23 @@ def test_images_of_d2_blocks_are_removed_from_the_media_dir(tmp_path: Path) -> N
     notion_pull.remove_images(tmp_path, media, ["notes/diagram%201.png", "outside.png"])
     assert sorted(p.name for p in media.iterdir()) == ["photo.png"]
     assert outside.exists()
+
+
+def test_a_d2_block_inside_a_toggle_is_refused() -> None:
+    # notion-push refuses a d2 block inside a toggle, so notion-pull must not write one.
+    notion_pull = cast(Any, load_module())
+    md = (
+        "<details>\n<summary><h2>Rejected option</h2></summary>\n\n"
+        "```d2\na -> b\n```\n\n</details>\n"
+    )
+    with pytest.raises(SystemExit):
+        notion_pull.check_pushable(md)
+
+
+def test_a_d2_block_outside_a_toggle_is_allowed() -> None:
+    notion_pull = cast(Any, load_module())
+    md = (
+        "<details>\n<summary>Notes</summary>\n\ntext\n\n</details>\n\n"
+        "```d2\na -> b\n```\n"
+    )
+    notion_pull.check_pushable(md)

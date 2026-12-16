@@ -454,3 +454,32 @@ def test_toggle_heading_whose_children_have_the_next_heading_is_exported_on_its_
         "![](Page/image.png)\n\n", "![](Page/image.png)\n\n## Empty\n\n"
     ).replace("after\n", "## After\n")
     assert sorted(exported) == ["i", "root", "t"]
+
+
+def test_toggle_heading_is_found_when_link_targets_contain_parentheses() -> None:
+    notion_fetch = cast(Any, load_module())
+    md = "## Toggle\n\n![](Page%20(R)/d.png)\n\nafter\n"
+    toggles = [
+        notion_fetch.exported_toggle(
+            "t", 2, "# Toggle\n\n![](Untitled%201/d.png)", frozenset()
+        )
+    ]
+    assert notion_fetch.wrap_toggle_headings(md, toggles) == (
+        "<details>\n<summary><h2>Toggle</h2></summary>\n\n"
+        "![](Page%20(R)/d.png)\n\n"
+        "</details>\n\n"
+        "after\n"
+    )
+
+
+def test_media_is_extracted_when_its_path_contains_parentheses(tmp_path: Path) -> None:
+    notion_fetch = cast(Any, load_module())
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("Page (R).md", "![](Page%20(R)/d.png)\n")
+        zf.writestr("Page (R)/d.png", b"png")
+
+    md = notion_fetch.markdown_from_zip(buf.getvalue(), tmp_path / "media")
+
+    assert md == f"![]({(tmp_path / 'media' / 'd.png').as_posix()})\n"
+    assert (tmp_path / "media" / "d.png").read_bytes() == b"png"
