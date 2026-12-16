@@ -3,6 +3,7 @@ set -euo pipefail
 
 # Open a Notion page in `delta tui` with its Notion comments imported for durable
 # AI review so you can quit, reopen, and converse with an agent about the doc.
+# The page is written by notion-pull, so it can be pushed back with notion-push.
 #
 # Usage:
 #   notion-review <notion-url> [--refresh] [--refresh-comments] [--profile PROFILE]
@@ -92,8 +93,7 @@ else
 fi
 
 if [ "$refresh" -eq 1 ]; then
-    notion-fetch "$url" "${profile_args[@]}" --comments-json "$tmp_comments" > "$doc"
-    (cd "$root" && delta tui threads import "${target_args[@]}" --path "$rel_path" < "$tmp_comments")
+    notion-pull "$url" "$doc" --comments "${profile_args[@]}"
 elif [ "$refresh_comments" -eq 1 ]; then
     notion-fetch "$url" "${profile_args[@]}" --comments-json - > "$tmp_comments"
     (cd "$root" && delta tui threads import "${target_args[@]}" --path "$rel_path" < "$tmp_comments")

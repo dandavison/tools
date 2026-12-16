@@ -69,7 +69,7 @@ def main() -> int:
     # Read before the export, so that an edit made during it counts as newer.
     updated = json.loads(
         run(["notion-fetch", url, "--metadata", *profile], cwd=Path.cwd())
-    )["updated"]
+    )[0]["updated"]
     fetch = ["notion-fetch", url, "--media-dir", file.stem, *profile]
     with tempfile.TemporaryDirectory(prefix="notion-pull-") as tmp:
         comments = Path(tmp) / "comments.json"
@@ -78,7 +78,6 @@ def main() -> int:
         )
         file.parent.mkdir(parents=True, exist_ok=True)
         markdown, images = d2_blocks_from_images(run(fetch, cwd=file.parent))
-        check_pushable(markdown)
         remove_images(file.parent, file.parent / file.stem, images)
         file.write_text(with_pull_record(with_notion_url(markdown, url), updated))
         if args.comments:

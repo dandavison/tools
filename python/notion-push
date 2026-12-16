@@ -196,7 +196,7 @@ def last_edited(url: str, profile: str | None) -> str:
     result = subprocess.run(cmd, stdout=subprocess.PIPE, text=True, check=False)
     if result.returncode != 0:
         die("notion-fetch --metadata failed")
-    return json.loads(result.stdout)["updated"]
+    return json.loads(result.stdout)[0]["updated"]
 
 
 def check_unchanged_since_pull(markdown: str, updated: str) -> None:
