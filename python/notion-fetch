@@ -14,15 +14,12 @@ high-fidelity export, identical to the "Export" menu item.
 Usage:
   notion-fetch <notion-url> [--recursive] [--profile "Profile 1"]
   notion-fetch <notion-url> --no-comments
-  notion-fetch <notion-url> --comments-json <path|->
   notion-fetch <notion-url> --media-dir <dir>
   notion-fetch --metadata <notion-url>... [--profile "Profile 1"]
 
 Notion's export omits comments, so the page's comment threads are fetched
-separately from the private record API and appended (unless --no-comments or
---comments-json is given). With --comments-json <path>, comments are written as
-JSON for `delta tui review import` instead of appended; with `--comments-json -`,
-only the comments JSON is printed to stdout without running the export.
+separately from the private record API and appended, unless --no-comments is
+given.
 
 Notion's export puts the page's uploaded images and files beside its Markdown.
 Without --media-dir they are dropped, and the Markdown's links to them are
@@ -101,11 +98,6 @@ def main() -> int:
         help="omit the appended ## Comments markdown section",
     )
     ap.add_argument(
-        "--comments-json",
-        metavar="PATH",
-        help="write structured comments JSON (for `delta tui review import`) to PATH, or `-` for stdout only (skips markdown export)",
-    )
-    ap.add_argument(
         "--media-dir",
         type=Path,
         help="write the page's images and files here and link to them (default: drop them)",
@@ -127,11 +119,6 @@ def main() -> int:
     if len(args.url) != 1:
         die("give one URL, or several with --metadata")
     block_id = extract_block_id(args.url[0])
-
-    if args.comments_json == "-":
-        json.dump(comments_json(block_id, token), sys.stdout, indent=2)
-        sys.stdout.write("\n")
-        return 0
 
     space_id = block_space_id(block_id, token)
     records = load_page_records(block_id, token)
@@ -175,11 +162,7 @@ def main() -> int:
     if (blocks.get(block_id) or {}).get("parent_table") == "collection":
         markdown = properties_to_frontmatter(markdown)
     sys.stdout.write(markdown)
-    if args.comments_json:
-        Path(args.comments_json).write_text(
-            json.dumps(comments_json(block_id, token), indent=2) + "\n"
-        )
-    elif not args.no_comments:
+    if not args.no_comments:
         sys.stdout.write(comments_markdown(block_id, token))
     return 0
 
@@ -864,81 +847,6 @@ def indented(value: str) -> str:
     """Cell text spanning several Notion blocks becomes indented paragraphs so it
     stays inside its bullet."""
     return "\n\n  ".join(line.strip() for line in value.splitlines() if line.strip())
-
-
-def comments_json(page_id: str, token: str) -> dict[str, Any]:
-    """Fetch comments as structured JSON for `delta tui review import`."""
-    records = load_page_records(page_id, token)
-    return build_comments_json(
-        records.get("block", {}),
-        page_id,
-        records.get("discussion", {}),
-        records.get("comment", {}),
-        records.get("notion_user", {}),
-    )
-
-
-def build_comments_json(
-    blocks: dict[str, Any],
-    page_id: str,
-    discussions: dict[str, Any],
-    comments: dict[str, Any],
-    users: dict[str, Any],
-) -> dict[str, Any]:
-    """Build `{"threads": [...]}` matching `delta tui review import`'s JSON schema."""
-    order = block_order(blocks, page_id)
-    position = {bid: i for i, bid in enumerate(order)}
-    grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
-    for c in comments.values():
-        if c.get("alive") is not False:
-            pid = c.get("parent_id")
-            if isinstance(pid, str):
-                grouped[pid].append(c)
-
-    def thread_key(discussion_id: str) -> tuple[int, str]:
-        anchor = (discussions.get(discussion_id) or {}).get("parent_id")
-        return position.get(anchor, len(order)), discussion_id
-
-    out_threads: list[dict[str, Any]] = []
-    for did in sorted(grouped, key=thread_key):
-        disc = discussions.get(did) or {}
-        quote = rich_text(disc.get("context"), users).strip()
-        parent_id = disc.get("parent_id")
-        parent_block = (
-            blocks.get(parent_id)
-            if isinstance(parent_id, str) and parent_id != page_id
-            else None
-        )
-        block_text = (
-            rich_text(
-                (parent_block.get("properties") or {}).get("title"), users
-            ).strip()
-            if parent_block
-            else ""
-        )
-        items: list[dict[str, Any]] = []
-        for c in sorted(grouped[did], key=lambda c: c.get("created_time") or 0):
-            author = users.get(c.get("created_by_id") or c.get("created_by")) or {}
-            entry: dict[str, Any] = {
-                "id": c["id"],
-                "author": user_name(author),
-                "body": rich_text(c.get("text"), users).strip(),
-            }
-            created_at = rfc3339(c.get("created_time"))
-            if created_at:
-                entry["created_at"] = created_at
-            items.append(entry)
-        thread: dict[str, Any] = {
-            "id": did,
-            "resolved": bool(disc.get("resolved")),
-            "comments": items,
-        }
-        if quote:
-            thread["quote"] = quote
-        if block_text:
-            thread["context"] = block_text
-        out_threads.append(thread)
-    return {"threads": out_threads}
 
 
 def comments_markdown(page_id: str, token: str) -> str:
