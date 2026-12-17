@@ -33,8 +33,7 @@ notion-fetch in the directory the Markdown will be written to.
 
 Notion's export renders a toggle heading as a plain heading followed by its
 children. notion-fetch finds the end of its children in the page export, and wraps
-the heading and children in <details>, which notion-push turns back into a toggle
-heading. When the page's blocks don't show where the children end (they do when the
+the heading and children in <details>, so that the toggle is kept. When the page's blocks don't show where the children end (they do when the
 toggle heading has no children, or is followed by a heading or the end of the page),
 it exports the toggle heading block on its own to find them, which costs one more
 export, and Notion runs exports slowly. It is not done with --recursive, and plain
@@ -589,8 +588,8 @@ def single_markdown(data: bytes) -> str:
 def wrap_toggle_headings(md: str, toggles: list[Toggle]) -> str:
     """Notion's export renders a toggle heading as a plain heading followed by its
     children, so the toggle is lost. Each toggle heading's children are found after the
-    heading in `md`, and the heading and children are wrapped in <details>, which
-    notion-push turns back into a toggle heading. A toggle heading is looked for after
+    heading in `md`, and the heading and children are wrapped in <details>. A toggle
+    heading is looked for after
     the toggle headings before it that don't contain it. Children from an export may
     have different links, since the block export puts media in a directory named after
     the block; the page export's are kept. The block export makes the heading the page
@@ -726,8 +725,8 @@ def any_links(md: str) -> str:
 
 def properties_to_frontmatter(md: str) -> str:
     """Notion's export of a database row puts its properties, one per line, in the
-    paragraph after the title. Move them into the YAML frontmatter, where
-    notion-push ignores them."""
+    paragraph after the title. Move them into the YAML frontmatter, apart from the
+    page's content."""
     match = re.match(r"(# [^\n]*\n\n)((?:[^\n]+\n)+)\n?", md)
     if not match:
         die("database row export does not start with a title and properties")
